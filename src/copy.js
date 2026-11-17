@@ -34,7 +34,10 @@ ZoteroMultipleLibraries.Copy = {
 	// Files handed to the zip writer between two checks of Cancel
 	BATCH_FILES: 100,
 	BATCH_BYTES: 64 * 1024 * 1024,
-	ITEMS_PER_TRANSACTION: 500,
+	// Small, so that other work in Zotero is not kept waiting for long
+	ITEMS_PER_TRANSACTION: 100,
+	// Items made but not yet loaded, at most (see open())
+	ITEMS_PER_LOAD: 2000,
 	// Attachments with a storage folder of their own (linkMode as toJSON() gives it)
 	STORED_LINK_MODES: ["imported_file", "imported_url", "embedded_image"],
 
@@ -803,70 +806,120 @@ ZoteroMultipleLibraries.Copy = {
 				skipped.add(json.key);
 				return true;
 			};
-			let saveItems = async (list) => {
-				for (let start = 0; start < list.length; start += this.ITEMS_PER_TRANSACTION) {
-					check();
-					let slice = list.slice(start, start + this.ITEMS_PER_TRANSACTION);
-					await Zotero.DB.executeTransaction(async () => {
-						for (let json of slice) {
-							let item = await make(Zotero.Item, rekey.get(json.key) || json.key);
-							let copy = Object.assign({}, json, { relations: relationsFor(json) });
-							if (rekey.has(json.parentItem)) {
-								copy.parentItem = rekey.get(json.parentItem);
-							}
-							if (rekey.size && json.itemType == "note" && typeof json.note == "string") {
-								// Pictures in a note are attachments, named in its HTML by key
-								copy.note = json.note.replace(
-									/(data-attachment-key=")([A-Z0-9]{8})(")/g,
-									(all, pre, key, post) => pre + (rekey.get(key) || key) + post
-								);
-							}
-							// Not meaningful outside the library the copy came from
-							delete copy.inPublications;
-							delete copy.md5;
-							delete copy.mtime;
-							item.fromJSON(copy, { strict: true });
-							await item.save(saveOptions);
-						}
-					});
-					for (let json of slice) {
-						have.add(json.key);
-					}
-					itemCount += slice.length;
-					onProgress(itemCount, total, "data");
-					await this._pause();
+			// Saving an item normally makes Zotero read it back from the database
+			// several times, which is most of the time an open takes. Zotero's own
+			// sync avoids that when it fills a library (skipCache) and loads the
+			// items in bulk afterwards; so does this. A parent has to be loaded
+			// before its children are saved, and the copy lists parents first, so
+			// that comes to one bulk load for each level (item, attachment or
+			// note, annotation).
+			let itemOptions = Object.assign({ skipCache: true }, saveOptions);
+			let unloadedIDs = [];
+			let unloadedKeys = new Set();
+			let loadSaved = async () => {
+				for (let start = 0; start < unloadedIDs.length; start += 500) {
+					await Zotero.Items.loadAll(libraryID, unloadedIDs.slice(start, start + 500));
 				}
+				unloadedIDs = [];
+				unloadedKeys.clear();
+			};
+			let batch = [];
+			let batchKeys = new Set();
+			let saveBatch = async () => {
+				if (!batch.length) {
+					return;
+				}
+				check();
+				let list = batch;
+				batch = [];
+				batchKeys = new Set();
+				let ids = [];
+				await Zotero.DB.executeTransaction(async () => {
+					for (let json of list) {
+						let item = await make(Zotero.Item, rekey.get(json.key) || json.key);
+						let copy = Object.assign({}, json, { relations: relationsFor(json) });
+						if (rekey.has(json.parentItem)) {
+							copy.parentItem = rekey.get(json.parentItem);
+						}
+						if (rekey.size && json.itemType == "note" && typeof json.note == "string") {
+							// Pictures in a note are attachments, named in its HTML by key
+							copy.note = json.note.replace(
+								/(data-attachment-key=")([A-Z0-9]{8})(")/g,
+								(all, pre, key, post) => pre + (rekey.get(key) || key) + post
+							);
+						}
+						// Not meaningful outside the library the copy came from
+						delete copy.inPublications;
+						delete copy.md5;
+						delete copy.mtime;
+						item.fromJSON(copy, { strict: true });
+						ids.push(await item.save(itemOptions));
+					}
+				});
+				unloadedIDs.push(...ids);
+				for (let json of list) {
+					have.add(json.key);
+					unloadedKeys.add(json.key);
+				}
+				itemCount += list.length;
+				onProgress(itemCount, total, "data");
+				await this._pause();
+				if (unloadedIDs.length >= this.ITEMS_PER_LOAD) {
+					await loadSaved();
+				}
+			};
+			// An item whose parent is already made; false if the parent is not
+			let take = async (json) => {
+				if (json.parentItem) {
+					if (batchKeys.has(json.parentItem)) {
+						await saveBatch();
+					}
+					if (!have.has(json.parentItem)) {
+						return false;
+					}
+					if (unloadedKeys.has(json.parentItem)) {
+						await saveBatch();
+						await loadSaved();
+					}
+				}
+				batch.push(json);
+				batchKeys.add(json.key);
+				if (batch.length >= this.ITEMS_PER_TRANSACTION) {
+					await saveBatch();
+				}
+				return true;
 			};
 			for (let chunkName of header.itemChunks) {
 				let chunk = await this._readEntryJSON(first, chunkName, tmp);
-				let ready = [];
-				let inChunk = new Set();
 				for (let json of chunk) {
-					if (leaveOut(json)) {
-						continue;
-					}
-					if (!json.parentItem || have.has(json.parentItem) || inChunk.has(json.parentItem)) {
-						ready.push(json);
-						inChunk.add(json.key);
-					}
-					else {
+					if (!leaveOut(json) && !(await take(json))) {
 						waiting.push(json);
 					}
 				}
-				await saveItems(ready);
 			}
+			await saveBatch();
+			// Children that came before their parents (not in a copy this plugin wrote)
 			while (waiting.length) {
-				waiting = waiting.filter(j => !leaveOut(j));
-				let ready = waiting.filter(j => have.has(j.parentItem));
-				if (!waiting.length) {
-					break;
+				let left = [];
+				let placed = 0;
+				for (let json of waiting) {
+					if (leaveOut(json)) {
+						placed++;
+					}
+					else if (await take(json)) {
+						placed++;
+					}
+					else {
+						left.push(json);
+					}
 				}
-				if (!ready.length) {
+				await saveBatch();
+				if (!placed) {
 					throw new this.Error("damaged", P.filename(path));
 				}
-				waiting = waiting.filter(j => !have.has(j.parentItem));
-				await saveItems(ready);
+				waiting = left;
 			}
+			await loadSaved();
 
 			// ---- files
 			let withFile = new Set();
