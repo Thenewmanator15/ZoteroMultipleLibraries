@@ -282,6 +282,47 @@ are never read for use nor written; the only read is the URL, to refuse a
 folder that My Library already syncs to (two libraries in one `zotero/`
 folder would collide).
 
+## A whole-library copy (`.zotlib`)
+
+`src/copy.js` saves one library to a file and opens such a file as a new
+library. It has no dialogs; `UI.saveLibraryCopy` and `UI.newLibraryFromFile`
+are the front.
+
+- **Data** is `toJSON()` of every collection, saved search and item, the form
+  Zotero's sync reads and writes, applied on open with `fromJSON()` and the
+  original key. Nothing is written to Zotero's tables directly, so the format
+  follows Zotero's own. Tag colours and last pages read, which live in synced
+  settings, travel in `data.json`.
+- **Layout**: a zip holding `data.json`, `items-0001.json` … (2,000 items
+  each, parents before children), `files/<key>/<path>` uncompressed, and
+  `library.json` (the header, written last because it names the other parts).
+- **The 2 GB limit**: `nsIZipReader` cannot open a zip over 2 GB, and
+  `nsIZipWriter` writes one without an error (tested: 1.9 GB opens; 2.5 GB,
+  3.7 GB and 5 GB do not). So a copy is split into parts of at most 1.5 GB
+  and 50,000 entries, a single file over that travels beside the parts, and
+  `save()` refuses to hand over a part that came out over the cap.
+- **Before anything is made**, `readHeader()` checks the format number, that
+  every part is present with the size the header gives, each entry's CRC, and
+  that every item type is known. `open()` then deletes the new library and
+  the folders it made if anything fails or the user cancels.
+- **Only files of attachments in the copy are written**: an entry must be
+  `files/<key>/<plain path>` for a stored-file attachment of the new library;
+  anything else in the zip is ignored.
+- **Storage folders are shared between libraries.** Zotero keeps an
+  attachment's files in `storage/<key>` whichever library the attachment is
+  in, so a copy opened beside its original would use, and on deletion remove,
+  the original's files. `_keysToChange()` gives a stored attachment a new key
+  when its key or folder is already in use on the computer; parents, the
+  pictures named in note HTML, related links and last pages follow.
+- **Linked files** cannot be saved outside My Library (Zotero refuses), so
+  they are left out with their annotations and counted.
+- A zip reader's list of entries keeps the file mapped until it is garbage
+  collected, which on Windows blocks replacing or deleting the copy, so
+  readers are closed and collected at once (`_closeReaders`).
+
+Not built: merging a copy into an existing library, and any use of the file
+to keep two computers in step.
+
 ### What was and was not tested
 
 Linking, the tree, the settings pane, and file syncing (verify, upload,

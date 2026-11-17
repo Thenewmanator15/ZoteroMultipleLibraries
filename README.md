@@ -37,6 +37,9 @@ Zotero 10 (developed and tested on 10.0.4 and 10.0.5).
   import (RIS, BibTeX, Zotero RDF, …); it becomes a library of its own, named
   after the file unless you type another name, instead of landing in
   whichever library was selected.
+- **Save a copy of a whole library**: right-click a library (My Library and
+  groups included) → Save Library Copy…, or File → Save Library Copy… for the
+  selected library. See "Copying a whole library" below.
 - **Rename**: right-click the library → Rename Library…, or double-click it.
 - **Delete**: right-click the library → Delete Library… (asks for
   confirmation; deletes the library, its items, and attachment files stored in
@@ -50,6 +53,46 @@ Zotero 10 (developed and tested on 10.0.4 and 10.0.5).
 Preference (Settings → Advanced → Config Editor):
 `extensions.zotero.multipleLibraries.separators` draws a thin line between
 libraries in the tree (default: on).
+
+## Copying a whole library
+
+Zotero's own File → Export Library… drops highlights, saved searches, tag
+colours, dates added and related links, and every item comes back with a new
+key. Save Library Copy… writes a `.zotlib` file that keeps them, to back a
+library up, move it to another computer without zotero.org, or hand it to
+someone.
+
+- **Save**: right-click the library → Save Library Copy…. The closing message
+  says how many items and files went in, and how many files could not (files
+  that were never downloaded to this computer).
+- **Open**: File → New Library from File… and pick the `.zotlib` file. It
+  opens as a new library named after the one it was saved from ("Thesis", or
+  "Thesis 2" if that name is taken), only on this computer until you turn on
+  syncing for it. It never merges into a library you already have.
+- **Big libraries** are saved as several files side by side (`Thesis.zotlib`,
+  `Thesis.zotlib.002`, …), each under 1.5 GB, because Zotero cannot open a zip
+  over 2 GB. Keep them in one folder and open the first.
+
+| Kept | Not kept |
+|---|---|
+| Items of every kind, with their keys and dates | Sync and WebDAV settings, passwords |
+| Notes, with the pictures in them | Linked files (Zotero only allows them in My Library; the count is shown) |
+| Attachment files and snapshots | Files not downloaded to this computer (the count is shown) |
+| Highlights and other annotations | Who in a group created or last changed an item |
+| Collections and saved searches | The "My Publications" mark |
+| Tags and tag colours | The search index (rebuilt after opening) |
+| Related links | |
+| The Bin | |
+| The last page read | |
+
+One exception to "keys are kept": Zotero names an attachment's storage folder
+by the attachment's key alone, in whichever library it is. So when a copy is
+opened on a computer where one of its attachments' keys is already in use
+(the original library is there too, or the copy was opened before), that
+attachment gets a new key and everything that points to it follows. Other
+items keep their keys, and each item records the address of its original
+(`dc:replaces`), so Word documents that cite the original find the copy when
+the original is not on the computer.
 
 ## Syncing
 
