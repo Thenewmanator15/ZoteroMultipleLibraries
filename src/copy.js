@@ -14,6 +14,12 @@
  *
  * Parts exist because Zotero cannot open a zip over 2 GB, and its zip writer
  * makes one without complaint.
+ *
+ * Every object keeps its key when a copy is opened, with one exception. Zotero
+ * names an attachment's storage folder by the key alone, whichever library the
+ * attachment is in, so a stored attachment whose key is already in use on this
+ * computer (the original is here too, or the copy was opened before) gets a
+ * new key, and everything that refers to it follows.
  */
 
 ZoteroMultipleLibraries.Copy = {
@@ -29,6 +35,8 @@ ZoteroMultipleLibraries.Copy = {
 	BATCH_FILES: 100,
 	BATCH_BYTES: 64 * 1024 * 1024,
 	ITEMS_PER_TRANSACTION: 500,
+	// Attachments with a storage folder of their own (linkMode as toJSON() gives it)
+	STORED_LINK_MODES: ["imported_file", "imported_url", "embedded_image"],
 
 	Error: class ZMLCopyError extends Error {
 		constructor(code, detail) {
@@ -141,6 +149,16 @@ ZoteroMultipleLibraries.Copy = {
 			}
 		};
 		let saving = p => p + ".saving";
+		// Files of an older copy at the same place, by that copy's own account
+		let oldFiles = [];
+		if (await IO.exists(path)) {
+			try {
+				let old = await this._inspect(path, { headerOnly: true });
+				oldFiles = [...old.header.parts, ...old.header.loose]
+					.map(f => f && f.name).filter(n => this._plainName(n));
+			}
+			catch (e) {}
+		}
 		let made = []; // every ".saving" file written
 		let writers = [];
 		let tmp = await this._tempDir();
@@ -226,7 +244,8 @@ ZoteroMultipleLibraries.Copy = {
 			let zw = this._zipWriter(saving(path));
 			writers.push(zw);
 			let used = 22;
-			let entries = 0;
+			// library.json, added last, is counted from the start
+			let entries = 1;
 			for (let name of ["data.json", ...chunkNames]) {
 				zw.addEntryFile(name, DEFLATE, Zotero.File.pathToFile(P.join(tmp, name)), false);
 				used += zw.getEntry(name).compressedSize + this._entryOverhead(name);
@@ -399,14 +418,11 @@ ZoteroMultipleLibraries.Copy = {
 				await IO.move(saving(p), p);
 			}
 			made = [];
-			// Parts of an older, longer copy at the same place would be stale
-			let keep = new Set(partPaths.map(p => P.filename(p).toLowerCase()));
-			for (let child of await IO.getChildren(dir)) {
-				let name = P.filename(child);
-				if (name.toLowerCase().startsWith(base.toLowerCase() + ".")
-						&& /^\.\d{3}$/.test(name.slice(base.length))
-						&& !keep.has(name.toLowerCase())) {
-					await IO.remove(child, { ignoreAbsent: true });
+			// Parts and loose files of the older copy that this one does not use
+			let keep = new Set([...partPaths, ...loosePaths].map(p => P.filename(p).toLowerCase()));
+			for (let name of oldFiles) {
+				if (!keep.has(name.toLowerCase())) {
+					await IO.remove(P.join(dir, name), { ignoreAbsent: true });
 				}
 			}
 			return {
@@ -457,7 +473,17 @@ ZoteroMultipleLibraries.Copy = {
 	 * @throws {Copy.Error} code "not-a-copy", "format-newer", "part-missing",
 	 *     "damaged" or "unknown-type"; `detail` names the file or the type
 	 */
-	async readHeader(path, { onProgress = () => {}, isCancelled = () => false } = {}) {
+	async readHeader(path, options = {}) {
+		return (await this._inspect(path, options)).header;
+	},
+
+	/**
+	 * readHeader(), also returning the keys of the stored attachments in the copy
+	 *
+	 * @param {Boolean} [options.headerOnly] - Read library.json and stop
+	 * @return {Promise<Object>} { header, storedKeys }
+	 */
+	async _inspect(path, { onProgress = () => {}, isCancelled = () => false, headerOnly = false } = {}) {
 		const IO = this._IOUtils, P = this._PathUtils;
 		path = this.firstPartPath(path);
 		let dir = P.parent(path);
@@ -491,6 +517,9 @@ ZoteroMultipleLibraries.Copy = {
 			if (!Array.isArray(header.parts) || !Array.isArray(header.loose)
 					|| !Array.isArray(header.itemChunks) || typeof header.name != "string") {
 				throw new this.Error("damaged", P.filename(path));
+			}
+			if (headerOnly) {
+				return { header, storedKeys: [] };
 			}
 
 			// Every part and loose file is there, whole
@@ -551,21 +580,27 @@ ZoteroMultipleLibraries.Copy = {
 					throw new this.Error("damaged", P.filename(path));
 				}
 			}
+			let storedKeys = [];
+			let seen = new Set();
 			for (let name of header.itemChunks) {
 				let chunk = await this._readEntryJSON(first, name, tmp);
 				if (!Array.isArray(chunk)) {
 					throw new this.Error("damaged", P.filename(path));
 				}
 				for (let json of chunk) {
-					if (!json || !/^[A-Z0-9]{8}$/.test(json.key || "")) {
+					if (!json || !/^[A-Z0-9]{8}$/.test(json.key || "") || seen.has(json.key)) {
 						throw new this.Error("damaged", P.filename(path));
 					}
+					seen.add(json.key);
 					if (!Zotero.ItemTypes.getID(json.itemType)) {
 						throw new this.Error("unknown-type", String(json.itemType));
 					}
+					if (json.itemType == "attachment" && this.STORED_LINK_MODES.includes(json.linkMode)) {
+						storedKeys.push(json.key);
+					}
 				}
 			}
-			return header;
+			return { header, storedKeys };
 		}
 		finally {
 			for (let zr of open) {
@@ -582,7 +617,7 @@ ZoteroMultipleLibraries.Copy = {
 	 * Where an entry of a copy belongs in a library, or null for anything
 	 * that is not a file of a stored attachment there.
 	 */
-	_destination(libraryID, entry) {
+	_destination(libraryID, entry, rekey) {
 		let m = /^files\/([A-Z0-9]{8})\/(.+)$/.exec(entry);
 		if (!m) {
 			return null;
@@ -591,12 +626,51 @@ ZoteroMultipleLibraries.Copy = {
 		if (!segments.every(s => this._plainName(s))) {
 			return null;
 		}
-		let item = Zotero.Items.getByLibraryAndKey(libraryID, m[1]);
+		let key = rekey.get(m[1]) || m[1];
+		let item = Zotero.Items.getByLibraryAndKey(libraryID, key);
 		if (!item || !item.isStoredFileAttachment()) {
 			return null;
 		}
 		let storageDir = Zotero.Attachments.getStorageDirectory(item).path;
-		return { key: m[1], storageDir, path: this._PathUtils.join(storageDir, ...segments) };
+		return { key, storageDir, path: this._PathUtils.join(storageDir, ...segments) };
+	},
+
+	/**
+	 * New keys for the stored attachments of a copy whose keys, and so whose
+	 * storage folders, are already in use on this computer
+	 *
+	 * @param {String[]} storedKeys
+	 * @return {Promise<Map<String, String>>} old key -> new key
+	 */
+	async _keysToChange(storedKeys) {
+		let taken = new Set();
+		for (let start = 0; start < storedKeys.length; start += 500) {
+			let slice = storedKeys.slice(start, start + 500);
+			let rows = await Zotero.DB.columnQueryAsync(
+				`SELECT DISTINCT key FROM items WHERE key IN (${slice.map(() => "?").join(",")})`, slice
+			);
+			for (let key of rows) {
+				taken.add(key);
+			}
+		}
+		let all = new Set(storedKeys);
+		let rekey = new Map();
+		for (let key of storedKeys) {
+			let folder = Zotero.Attachments.getStorageDirectoryByLibraryAndKey(0, key).path;
+			if (!taken.has(key) && !(await this._IOUtils.exists(folder))) {
+				continue;
+			}
+			let fresh;
+			do {
+				fresh = Zotero.DataObjectUtilities.generateKey();
+			}
+			while (all.has(fresh)
+				|| await Zotero.DB.valueQueryAsync("SELECT COUNT(*) FROM items WHERE key=?", fresh)
+				|| await this._IOUtils.exists(Zotero.Attachments.getStorageDirectoryByLibraryAndKey(0, fresh).path));
+			all.add(fresh);
+			rekey.set(key, fresh);
+		}
+		return rekey;
 	},
 
 	/**
@@ -620,8 +694,9 @@ ZoteroMultipleLibraries.Copy = {
 				throw new this.Error("cancelled");
 			}
 		};
-		let header = await this.readHeader(path, { onProgress, isCancelled });
+		let { header, storedKeys } = await this._inspect(path, { onProgress, isCancelled });
 		check();
+		let rekey = await this._keysToChange(storedKeys);
 		let library = await ZML.Libraries.create(name);
 		let libraryID = library.libraryID;
 		let madeDirs = new Set();
@@ -637,11 +712,15 @@ ZoteroMultipleLibraries.Copy = {
 			let relationsFor = (json) => {
 				let out = {};
 				for (let [predicate, value] of Object.entries(json.relations || {})) {
-					out[predicate] = (Array.isArray(value) ? value : [value]).map(
-						uri => (source && typeof uri == "string" && uri.startsWith(source + "/")
-							? target + uri.slice(source.length)
-							: uri)
-					);
+					out[predicate] = (Array.isArray(value) ? value : [value]).map((uri) => {
+						if (!source || typeof uri != "string" || !uri.startsWith(source + "/")) {
+							return uri;
+						}
+						let m = /^\/items\/([A-Z0-9]{8})$/.exec(uri.slice(source.length));
+						return m && rekey.has(m[1])
+							? `${target}/items/${rekey.get(m[1])}`
+							: target + uri.slice(source.length);
+					});
 				}
 				// A link to the original finds the copy when the original is not on
 				// this computer (Word citations are looked up this way)
@@ -652,10 +731,10 @@ ZoteroMultipleLibraries.Copy = {
 			};
 			let queue = new Zotero.Notifier.Queue();
 			let saveOptions = { skipSelect: true, skipDateModifiedUpdate: true, notifierQueue: queue };
-			let make = async (ObjectClass, json) => {
+			let make = async (ObjectClass, key) => {
 				let obj = new ObjectClass();
 				obj.libraryID = libraryID;
-				obj.key = json.key;
+				obj.key = key;
 				await obj.loadPrimaryData();
 				return obj;
 			};
@@ -670,7 +749,7 @@ ZoteroMultipleLibraries.Copy = {
 						throw new this.Error("damaged", P.filename(path));
 					}
 					for (let json of ready) {
-						let collection = await make(Zotero.Collection, json);
+						let collection = await make(Zotero.Collection, json.key);
 						collection.fromJSON(json, { strict: true });
 						await collection.save(saveOptions);
 						have.add(json.key);
@@ -678,7 +757,7 @@ ZoteroMultipleLibraries.Copy = {
 					pending = pending.filter(j => !have.has(j.key));
 				}
 				for (let json of data.searches || []) {
-					let search = await make(Zotero.Search, json);
+					let search = await make(Zotero.Search, json.key);
 					search.fromJSON(json, { strict: true });
 					await search.save(saveOptions);
 				}
@@ -709,8 +788,18 @@ ZoteroMultipleLibraries.Copy = {
 					let slice = list.slice(start, start + this.ITEMS_PER_TRANSACTION);
 					await Zotero.DB.executeTransaction(async () => {
 						for (let json of slice) {
-							let item = await make(Zotero.Item, json);
+							let item = await make(Zotero.Item, rekey.get(json.key) || json.key);
 							let copy = Object.assign({}, json, { relations: relationsFor(json) });
+							if (rekey.has(json.parentItem)) {
+								copy.parentItem = rekey.get(json.parentItem);
+							}
+							if (rekey.size && json.itemType == "note" && typeof json.note == "string") {
+								// Pictures in a note are attachments, named in its HTML by key
+								copy.note = json.note.replace(
+									/(data-attachment-key=")([A-Z0-9]{8})(")/g,
+									(all, pre, key, post) => pre + (rekey.get(key) || key) + post
+								);
+							}
 							// Not meaningful outside the library the copy came from
 							delete copy.inPublications;
 							delete copy.md5;
@@ -762,11 +851,17 @@ ZoteroMultipleLibraries.Copy = {
 			let withFile = new Set();
 			let partPaths = [path, ...header.parts.map(f => P.join(dir, f.name))];
 			let place = async (entry, write) => {
-				let dest = this._destination(libraryID, entry);
+				let dest = this._destination(libraryID, entry, rekey);
 				if (!dest) {
 					return;
 				}
-				madeDirs.add(dest.storageDir);
+				if (!madeDirs.has(dest.storageDir)) {
+					// Never a folder that was here before (see _keysToChange)
+					if (await IO.exists(dest.storageDir)) {
+						throw new this.Error("folder-in-use", dest.key);
+					}
+					madeDirs.add(dest.storageDir);
+				}
 				await IO.makeDirectory(P.parent(dest.path), { createAncestors: true });
 				await write(dest.path);
 				withFile.add(dest.key);
@@ -813,7 +908,7 @@ ZoteroMultipleLibraries.Copy = {
 				await Zotero.SyncedSettings.set(libraryID, "tagColors", tagColors);
 			}
 			for (let [key, page] of Object.entries(data.lastPages || {})) {
-				let item = Zotero.Items.getByLibraryAndKey(libraryID, key);
+				let item = Zotero.Items.getByLibraryAndKey(libraryID, rekey.get(key) || key);
 				if (item && item.isFileAttachment()) {
 					try {
 						await item.setAttachmentLastPageIndex(page);
@@ -835,6 +930,7 @@ ZoteroMultipleLibraries.Copy = {
 				files: withFile.size,
 				missingFiles: stored.length - withFile.size,
 				skippedLinked,
+				rekeyed: rekey.size,
 			};
 		}
 		catch (e) {

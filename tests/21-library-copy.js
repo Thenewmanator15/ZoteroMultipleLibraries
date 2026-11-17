@@ -72,10 +72,14 @@ try {
 		let cols = Zotero.Collections.getByLibrary(id, true, true);
 		let ss = await Zotero.Searches.getAll(id);
 		return {
-			keys: items.map(i => i.key).sort().join(","),
+			// Stored attachments are listed apart: theirs are the only keys that may change
+			keys: items.filter(i => !i.isStoredFileAttachment()).map(i => i.key).sort().join(","),
+			storedKeys: items.filter(i => i.isStoredFileAttachment()).map(i => i.key).sort().join(","),
+			noteNamesItsImage: !!image && Zotero.Items.get(image.parentID).getNote().includes(`data-attachment-key="${image.key}"`),
+			pdfPath: pdf ? await pdf.getFilePathAsync() : null,
 			regular: items.filter(i => i.isRegularItem()).map(i => i.getField("title") + (i.deleted ? " (bin)" : "")).sort(),
 			creators: b ? b.getCreators().map(c => c.lastName) : null,
-			notes: items.filter(i => i.isNote()).map(i => i.getNote()).sort(),
+			notes: items.filter(i => i.isNote()).map(i => i.getNote().replace(/data-attachment-key="[A-Z0-9]{8}"/, "data-attachment-key")).sort(),
 			attachments: atts.map(i => i.attachmentLinkMode + ":" + (i.attachmentFilename || i.getField("url") || "")).sort(),
 			pdfOnDisk: pdf ? await pdf.fileExists() : false,
 			pdfDiskName: pdf && (await pdf.getFilePathAsync()) ? PathUtils.filename(await pdf.getFilePathAsync()) : null,
@@ -138,40 +142,68 @@ try {
 		&& header.parts.length == 0 && header.loose.length == 0 && header.itemChunks.join() == "items-0001.json"
 		&& !JSON.stringify(header).includes("password") && !JSON.stringify(header).includes("webdav");
 
-	// ---- open
-	if (typeof ZML.Copy.open == "function") {
-		let read = await ZML.Copy.readHeader(copyPath);
-		let phases = [];
-		let opened = await ZML.Copy.open(copyPath, "CP B", { onProgress: (d, t, phase) => phases.push(phase) });
-		let B = opened.library;
-		out.B = await describe(B);
-		out.differences = Object.keys(out.A).filter(k => JSON.stringify(out.A[k]) != JSON.stringify(out.B[k]));
-		let bItems = await Zotero.Items.getAll(B.libraryID, false, true);
-		let bPdf = bItems.find(i => i.attachmentFilename == ODD_NAME && i.isStoredFileAttachment());
-		let bBook = bItems.find(i => i.isRegularItem() && i.getField("title") == "CP book");
-		let replaced = await Zotero.Relations.getByPredicateAndObject(
-			"item", Zotero.Relations.replacedItemPredicate, `${header.sourceLibraryURI}/items/${book.key}`
-		);
-		out.opened = {
-			items: opened.items, files: opened.files, missingFiles: opened.missingFiles,
-			phases: [...new Set(phases)],
-			headerName: read.name,
-			managed: ZML.Libraries.isManagedLibrary(B),
-			local: ZML.Libraries.isLocalLibrary ? ZML.Libraries.isLocalLibrary(B) : !ZML.Libraries.isLinkedLibrary(B),
-			pdfToUpload: bPdf.attachmentSyncState == Zotero.Sync.Storage.Local.SYNC_STATE_TO_UPLOAD,
-			unsynced: bItems.every(i => !i.synced && i.version == 0),
-			replacedFinds: replaced.map(i => i.libraryID == B.libraryID && i.id == bBook.id),
-			relatedPointsInside: JSON.stringify(bBook.toJSON().relations["dc:relation"]) == JSON.stringify([Zotero.URI.getItemURI(bItems.find(i => i.isRegularItem() && i.getField("title") == "CP article"))]),
-			myLibraryUntouched: (await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false, true)).length == myLibraryBefore,
-			sourceUnchanged: before == await fingerprint(),
-		};
-		out.openPass = !out.differences.length && opened.items == itemTotal && opened.files == 2 && opened.missingFiles == 1
-			&& out.opened.phases.join() == "check,data,files" && read.name == "CP A"
-			&& out.opened.managed && out.opened.local && out.opened.pdfToUpload && out.opened.unsynced
-			&& out.opened.replacedFinds.join() == "true" && out.opened.relatedPointsInside
-			&& out.opened.myLibraryUntouched && out.opened.sourceUnchanged;
+	// ---- open beside the original: stored attachments get new keys, since
+	// Zotero names an attachment's folder by its key alone
+	const CHANGES = ["pdfPath", "storedKeys"];
+	let read = await ZML.Copy.readHeader(copyPath);
+	let phases = [];
+	let opened = await ZML.Copy.open(copyPath, "CP B", { onProgress: (d, t, phase) => phases.push(phase) });
+	let B = opened.library;
+	out.B = await describe(B);
+	out.differences = Object.keys(out.A).filter(k => JSON.stringify(out.A[k]) != JSON.stringify(out.B[k]));
+	let bItems = await Zotero.Items.getAll(B.libraryID, false, true);
+	let bPdf = bItems.find(i => i.attachmentFilename == ODD_NAME && i.isStoredFileAttachment());
+	let bBook = bItems.find(i => i.isRegularItem() && i.getField("title") == "CP book");
+	let replaced = await Zotero.Relations.getByPredicateAndObject(
+		"item", Zotero.Relations.replacedItemPredicate, `${header.sourceLibraryURI}/items/${book.key}`
+	);
+	let replacedPdf = await Zotero.Relations.getByPredicateAndObject(
+		"item", Zotero.Relations.replacedItemPredicate, `${header.sourceLibraryURI}/items/${att.key}`
+	);
+	out.opened = {
+		items: opened.items, files: opened.files, missingFiles: opened.missingFiles,
+		skippedLinked: opened.skippedLinked, rekeyed: opened.rekeyed,
+		phases: [...new Set(phases)],
+		headerName: read.name,
+		managed: ZML.Libraries.isManagedLibrary(B),
+		local: ZML.Libraries.isLocalLibrary(B),
+		noSharedKeys: !out.B.storedKeys.split(",").some(k => out.A.storedKeys.split(",").includes(k)),
+		ownFile: !!out.B.pdfPath && out.B.pdfPath != out.A.pdfPath,
+		pdfToUpload: bPdf.attachmentSyncState == Zotero.Sync.Storage.Local.SYNC_STATE_TO_UPLOAD,
+		unsynced: bItems.every(i => !i.synced && i.version == 0),
+		replacedFinds: replaced.map(i => i.libraryID == B.libraryID && i.id == bBook.id),
+		replacedPdfFinds: replacedPdf.map(i => i.id == bPdf.id),
+		relatedPointsInside: JSON.stringify(bBook.toJSON().relations["dc:relation"]) == JSON.stringify([Zotero.URI.getItemURI(bItems.find(i => i.isRegularItem() && i.getField("title") == "CP article"))]),
+		myLibraryUntouched: (await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false, true)).length == myLibraryBefore,
+		sourceUnchanged: before == await fingerprint(),
+	};
+	// Deleting the copy's library leaves the original's files alone
+	await ZML.Libraries.erase(B);
+	out.opened.originalFilesSurvive = (await att.fileExists()) && (await img.fileExists()) && !(await IOUtils.exists(out.B.pdfPath));
+	out.openPass = out.differences.sort().join() == CHANGES.join() && opened.items == itemTotal
+		&& opened.files == 2 && opened.missingFiles == 1 && opened.skippedLinked == 0 && opened.rekeyed == 3
+		&& out.opened.phases.join() == "check,data,files" && read.name == "CP A"
+		&& out.opened.managed && out.opened.local && out.opened.noSharedKeys && out.opened.ownFile
+		&& out.B.noteNamesItsImage && out.opened.pdfToUpload && out.opened.unsynced
+		&& out.opened.replacedFinds.join() == "true" && out.opened.replacedPdfFinds.join() == "true"
+		&& out.opened.relatedPointsInside
+		&& out.opened.myLibraryUntouched && out.opened.sourceUnchanged && out.opened.originalFilesSurvive;
+
+	// ---- open where the original is not (another computer): every key is kept
+	let storageDirs = (await Zotero.Items.getAll(lib, false, true)).filter(i => i.isStoredFileAttachment())
+		.map(i => Zotero.Attachments.getStorageDirectory(i).path);
+	await ZML.Libraries.erase(A);
+	for (let d of storageDirs) {
+		// (Zotero leaves the folder of a picture in a note behind when a library goes)
+		await IOUtils.remove(d, { recursive: true, ignoreAbsent: true });
 	}
-	out.pass = !!out.savePass && !!out.openPass;
+	let away = await ZML.Copy.open(copyPath, "CP B");
+	out.C = await describe(away.library);
+	out.awayDifferences = Object.keys(out.A).filter(k => JSON.stringify(out.A[k]) != JSON.stringify(out.C[k]));
+	out.away = { rekeyed: away.rekeyed, files: away.files, pdfOnDisk: out.C.pdfOnDisk, imageOnDisk: out.C.imageOnDisk };
+	out.awayPass = !out.awayDifferences.length && away.rekeyed == 0 && away.files == 2
+		&& out.C.pdfOnDisk && out.C.imageOnDisk && out.C.noteNamesItsImage;
+	out.pass = !!out.savePass && !!out.openPass && !!out.awayPass;
 }
 catch (e) {
 	out.error = String(e) + "\n" + (e.stack || "").slice(0, 900);
