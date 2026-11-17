@@ -94,8 +94,9 @@ links follow the new key. Every other item keeps its key, and each item
 records the address of its original (`dc:replaces`), so Word documents that
 cite the original find the copy when the original is not on the computer.
 
-Opening takes about 3 ms an item plus the time to copy the files, and Zotero
-stays usable meanwhile. If Zotero is closed before an open has finished, the
+Opening takes about 5 ms an item (the time Zotero's own save takes) plus the
+time to copy the files, so around a minute for 10,000 items, and Zotero stays
+usable meanwhile. If Zotero is closed before an open has finished, the
 half-made library is removed at the next start; open the copy again.
 
 ## Syncing

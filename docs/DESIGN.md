@@ -321,11 +321,12 @@ are the front.
   same synthetic group ID).
 - **Linked files** cannot be saved outside My Library (Zotero refuses), so
   they are left out with their annotations and counted, at save and at open.
-- **Speed**: an ordinary `item.save()` reads the item back from the database
-  several times. `open()` saves with `skipCache`, as Zotero's sync does, and
-  loads the items in bulk (`Zotero.Items.loadAll`) once for each level of
-  parents, which is about four times faster. Transactions hold 100 items so
-  that other work in Zotero is not kept waiting.
+- **Speed**: `open()` costs what Zotero's `item.save()` costs, about 5 ms for
+  an item with a dozen fields (45 queries, of which 26 write the fields one at
+  a time). Saving with `skipCache` and loading in bulk afterwards was tried
+  and measured side by side: no faster for such items, so the ordinary path
+  is used. Transactions hold 100 items so that other work in Zotero is not
+  kept waiting.
 - **Interrupted open**: the new library carries `copyIncomplete` in its
   settings until it is finished; `removeIncomplete()` at startup removes a
   library that still has it.
@@ -337,8 +338,9 @@ are the front.
   leaves its row in `publicationsItems` (the table has no foreign key), and
   a new item that later gets the same itemID is then taken to be in My
   Publications, which makes it impossible to save outside My Library.
-  `open()` deletes such rows for the items it has just made. It is the only
-  place the plugin writes to one of Zotero's tables directly.
+  `open()` looks for such a row for each item it has just made, deletes it
+  and reloads the item. It is the only place the plugin writes to one of
+  Zotero's tables directly.
 - A zip reader's list of entries keeps the file mapped until it is garbage
   collected, which on Windows blocks replacing or deleting the copy, so
   readers are closed and collected at once (`_closeReaders`).

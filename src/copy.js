@@ -38,8 +38,6 @@ ZoteroMultipleLibraries.Copy = {
 	BATCH_BYTES: 64 * 1024 * 1024,
 	// Small, so that other work in Zotero is not kept waiting for long
 	ITEMS_PER_TRANSACTION: 100,
-	// Items made but not yet loaded, at most (see open())
-	ITEMS_PER_LOAD: 2000,
 	// Attachments with a storage folder of their own (linkMode as toJSON() gives it)
 	STORED_LINK_MODES: ["imported_file", "imported_url", "embedded_image"],
 
@@ -940,32 +938,10 @@ ZoteroMultipleLibraries.Copy = {
 				skipped.add(json.key);
 				return true;
 			};
-			// Saving an item normally makes Zotero read it back from the database
-			// several times, which is most of the time an open takes. Zotero's own
-			// sync avoids that when it fills a library (skipCache) and loads the
-			// items in bulk afterwards; so does this. A parent has to be loaded
-			// before its children are saved, and the copy lists parents first, so
-			// that comes to one bulk load for each level (item, attachment or
-			// note, annotation).
-			let itemOptions = Object.assign({ skipCache: true }, saveOptions);
-			let unloadedIDs = [];
-			let unloadedKeys = new Set();
-			let loadSaved = async () => {
-				for (let start = 0; start < unloadedIDs.length; start += 500) {
-					let ids = unloadedIDs.slice(start, start + 500);
-					// Zotero leaves a row behind when an item in My Publications is
-					// deleted for good, and a new item that later gets the same number
-					// is then taken to be in My Publications, which outside My Library
-					// makes it impossible to save. None of these items can be in My
-					// Publications, so any such row is a leftover.
-					await Zotero.DB.queryAsync(
-						`DELETE FROM publicationsItems WHERE itemID IN (${ids.map(id => parseInt(id)).join(",")})`
-					);
-					await Zotero.Items.loadAll(libraryID, ids);
-				}
-				unloadedIDs = [];
-				unloadedKeys.clear();
-			};
+			// Each item goes through Zotero's ordinary save(). (Saving with
+			// skipCache and loading in bulk afterwards, as Zotero's sync can,
+			// was tried and measured: no faster for items with a normal number
+			// of fields, whose cost is in writing the fields.)
 			let batch = [];
 			let batchKeys = new Set();
 			let saveBatch = async () => {
@@ -976,7 +952,7 @@ ZoteroMultipleLibraries.Copy = {
 				let list = batch;
 				batch = [];
 				batchKeys = new Set();
-				let ids = [];
+				let made = [];
 				await Zotero.DB.executeTransaction(async () => {
 					for (let json of list) {
 						let item = await make(Zotero.Item, rekey.get(json.key) || json.key);
@@ -996,34 +972,39 @@ ZoteroMultipleLibraries.Copy = {
 						delete copy.md5;
 						delete copy.mtime;
 						item.fromJSON(copy, { strict: true });
-						ids.push(await item.save(itemOptions));
+						await item.save(saveOptions);
+						made.push(item);
+					}
+					// Zotero leaves a row behind when an item in My Publications is
+					// deleted for good, and a new item that later gets the same number
+					// is then taken to be in My Publications, which outside My Library
+					// makes it impossible to save. None of these items can be in My
+					// Publications, so a row for one of them is such a leftover.
+					let ids = made.map(item => item.id);
+					let leftover = await Zotero.DB.columnQueryAsync(
+						`SELECT itemID FROM publicationsItems WHERE itemID IN (${ids.join(",")})`
+					);
+					if (leftover.length) {
+						await Zotero.DB.queryAsync(
+							`DELETE FROM publicationsItems WHERE itemID IN (${leftover.map(id => parseInt(id)).join(",")})`
+						);
+						for (let item of made.filter(item => leftover.includes(item.id))) {
+							await item.loadPrimaryData(true);
+						}
 					}
 				});
-				unloadedIDs.push(...ids);
 				for (let json of list) {
 					have.add(json.key);
-					unloadedKeys.add(json.key);
 				}
 				itemCount += list.length;
 				onProgress(itemCount, total, "data");
 				await this._pause();
-				if (unloadedIDs.length >= this.ITEMS_PER_LOAD) {
-					await loadSaved();
-				}
 			};
-			// An item whose parent is already made; false if the parent is not
+			// An item whose parent is already made, or made earlier in the same
+			// batch; false if the parent is not
 			let take = async (json) => {
-				if (json.parentItem) {
-					if (batchKeys.has(json.parentItem)) {
-						await saveBatch();
-					}
-					if (!have.has(json.parentItem)) {
-						return false;
-					}
-					if (unloadedKeys.has(json.parentItem)) {
-						await saveBatch();
-						await loadSaved();
-					}
+				if (json.parentItem && !have.has(json.parentItem) && !batchKeys.has(json.parentItem)) {
+					return false;
 				}
 				batch.push(json);
 				batchKeys.add(json.key);
@@ -1062,7 +1043,6 @@ ZoteroMultipleLibraries.Copy = {
 				}
 				waiting = left;
 			}
-			await loadSaved();
 
 			// ---- files
 			let withFile = new Set();
