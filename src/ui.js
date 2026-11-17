@@ -1,7 +1,7 @@
 /* global Zotero, Services, ZoteroMultipleLibraries */
 /*
- * Menus and dialogs: New Library…, Library Settings…, Rename Library…,
- * Delete Library…
+ * Menus and dialogs: New Library…, New Library from File…, Save Library Copy…,
+ * Library Settings…, Rename Library…, Delete Library…
  */
 
 ZoteroMultipleLibraries.UI = {
@@ -17,6 +17,9 @@ ZoteroMultipleLibraries.UI = {
 			&& rows[0].type == "group" && !ZML.Libraries.isManagedLibrary(rows[0].ref);
 		let isLinkedRow = rows => rows && rows.length == 1
 			&& rows[0].type == "group" && ZML.Libraries.isLinkedLibrary(rows[0].ref);
+		// My Library, a group or one of this plugin's libraries: anything but a feed
+		let isLibraryRow = rows => rows && rows.length == 1
+			&& (rows[0].type == "library" || rows[0].type == "group");
 
 		// Collection tree context menu
 		this._menuIDs.push(Zotero.MenuManager.registerMenu({
@@ -35,6 +38,14 @@ ZoteroMultipleLibraries.UI = {
 					l10nID: "zml-menu-new-library-from-file",
 					icon: libraryIcon,
 					onCommand: (event, _context) => this.newLibraryFromFile(event.target.ownerGlobal),
+				},
+				{
+					menuType: "menuitem",
+					l10nID: "zml-menu-save-library-copy",
+					onShowing: (_event, context) => context.setVisible(isLibraryRow(context.collectionTreeRows)),
+					onCommand: (event, context) => this.saveLibraryCopy(
+						event.target.ownerGlobal, context.collectionTreeRows[0].ref
+					),
 				},
 				{
 					menuType: "menuitem",
@@ -98,8 +109,31 @@ ZoteroMultipleLibraries.UI = {
 					icon: libraryIcon,
 					onCommand: (event, _context) => this.newLibraryFromFile(event.target.ownerGlobal),
 				},
+				{
+					menuType: "menuitem",
+					l10nID: "zml-menu-save-library-copy",
+					onShowing: (event, context) => context.setEnabled(
+						!!this._selectedLibrary(event.target.ownerGlobal)
+					),
+					onCommand: (event, _context) => this.saveLibraryCopy(
+						event.target.ownerGlobal, this._selectedLibrary(event.target.ownerGlobal)
+					),
+				},
 			],
 		}));
+	},
+
+	/**
+	 * The library selected in a window, unless it is a feed
+	 */
+	_selectedLibrary(window) {
+		try {
+			let library = Zotero.Libraries.get(window.ZoteroPane.getSelectedLibraryID());
+			return library && library.libraryType != "feed" ? library : null;
+		}
+		catch (e) {
+			return null;
+		}
 	},
 
 	uninit() {
@@ -252,7 +286,8 @@ ZoteroMultipleLibraries.UI = {
 	 * Import a file into a new library of its own, so that an import never
 	 * lands in whichever library happened to be selected. The library is
 	 * only made for a file Zotero can read, and is named after the file
-	 * unless the user types another name.
+	 * unless the user types another name. A .zotlib copy opens as the
+	 * library it was saved from (see _newLibraryFromCopy).
 	 *
 	 * @param {Window} window
 	 * @param {String} [path] - The file to import; asked for if not given
@@ -267,10 +302,15 @@ ZoteroMultipleLibraries.UI = {
 				let fp = new FilePicker();
 				fp.init(window, title, fp.modeOpen);
 				fp.appendFilters(fp.filterAll);
+				fp.appendFilter(this._getString("zml-copy-file-type"), "*.zotlib");
 				if (await fp.show() != fp.returnOK) {
 					return null;
 				}
 				path = fp.file;
+			}
+			if (ZML.Copy.isCopyPath(path)) {
+				// A whole-library copy made by "Save Library Copy…"
+				return await this._newLibraryFromCopy(window, path);
 			}
 			let translation = new Zotero.Translate.Import();
 			translation.setLocation(Zotero.File.pathToFile(path));
@@ -303,6 +343,185 @@ ZoteroMultipleLibraries.UI = {
 		catch (e) {
 			ZML.Util.error(e);
 			this._alert(window, title, String(e));
+			return null;
+		}
+	},
+
+	/**
+	 * A window showing how far a save or an open has got, with Cancel
+	 *
+	 * @return {Object} { update(done, total, label), cancelled, close() }
+	 */
+	_openProgress(window, title) {
+		const ZML = ZoteroMultipleLibraries;
+		let state = { cancelled: false, closed: false, done: 0, total: 0, label: "", render: null };
+		let dialog = null;
+		if (ZML._chromeHandle) {
+			try {
+				dialog = window.openDialog(
+					"chrome://zotero-multiple-libraries/content/copy-progress.xhtml",
+					"",
+					"chrome,centerscreen,resizable=no,dialog=yes",
+					{ title, cancelLabel: this._getString("zml-copy-cancel"), state }
+				);
+			}
+			catch (e) {
+				ZML.Util.error(e);
+			}
+		}
+		return {
+			update(done, total, label) {
+				state.done = done;
+				state.total = total;
+				state.label = label;
+				if (state.render) {
+					state.render();
+				}
+			},
+			get cancelled() {
+				return state.cancelled;
+			},
+			close() {
+				state.closed = true;
+				try {
+					if (dialog && !dialog.closed) {
+						dialog.close();
+					}
+				}
+				catch (e) {}
+			},
+		};
+	},
+
+	/**
+	 * What to tell the user when saving or opening a copy fails
+	 */
+	_copyErrorText(e) {
+		const CODES = ["format-newer", "unknown-type", "part-missing", "damaged", "not-a-copy", "cannot-write"];
+		if (e && CODES.includes(e.code)) {
+			return this._getString("zml-copy-error-" + e.code, { detail: e.detail || "" });
+		}
+		return this._getString("zml-copy-error-other", { error: String(e && e.message || e) });
+	},
+
+	/**
+	 * Save a whole library (My Library, a group or one of this plugin's) to a
+	 * .zotlib copy that "New Library from File…" opens again
+	 *
+	 * @param {Window} window
+	 * @param {Zotero.Library} library
+	 * @param {String} [path] - Where to save; asked for if not given
+	 * @return {Promise<Object|null>} What Copy.save() returned, or null
+	 */
+	async saveLibraryCopy(window, library, path) {
+		const ZML = ZoteroMultipleLibraries;
+		let title = this._getString("zml-copy-save-title");
+		let progress = null;
+		try {
+			if (!library || library.libraryType == "feed") {
+				return null;
+			}
+			if (!path) {
+				let { FilePicker } = window.ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+				let fp = new FilePicker();
+				fp.init(window, title, fp.modeSave);
+				fp.appendFilter(this._getString("zml-copy-file-type"), "*.zotlib");
+				fp.defaultString = Zotero.File.getValidFileName(library.name) + ".zotlib";
+				fp.defaultExtension = "zotlib";
+				let rv = await fp.show();
+				if (rv != fp.returnOK && rv != fp.returnReplace) {
+					return null;
+				}
+				path = fp.file;
+				if (!ZML.Copy.isCopyPath(path)) {
+					path += ".zotlib";
+				}
+			}
+			progress = this._openProgress(window, title);
+			let result = await ZML.Copy.save(library.libraryID, path, {
+				onProgress: (done, total, phase) => progress.update(
+					done, total, this._getString("zml-copy-progress-save-" + phase, { name: library.name })
+				),
+				isCancelled: () => progress.cancelled,
+			});
+			progress.close();
+			progress = null;
+			let lines = [this._getString("zml-copy-saved", {
+				items: result.items, binned: result.binned, files: result.files,
+			})];
+			if (result.missingFiles) {
+				lines.push(this._getString("zml-copy-saved-missing", { missing: result.missingFiles }));
+			}
+			let pieces = result.parts.length + result.loose.length;
+			if (pieces > 1) {
+				lines.push(this._getString("zml-copy-saved-parts", {
+					count: pieces, name: window.PathUtils.filename(result.parts[0]),
+				}));
+			}
+			this._alert(window, title, lines.join("\n\n"));
+			return result;
+		}
+		catch (e) {
+			if (progress) {
+				progress.close();
+			}
+			if (e && e.code == "cancelled") {
+				return null;
+			}
+			ZML.Util.error(e);
+			this._alert(window, title, this._copyErrorText(e));
+			return null;
+		}
+	},
+
+	/**
+	 * Open a .zotlib copy as a new library, named as the library it was
+	 * saved from ("Thesis", or "Thesis 2" when that name is taken)
+	 *
+	 * @return {Promise<Zotero.Group|null>}
+	 */
+	async _newLibraryFromCopy(window, path) {
+		const ZML = ZoteroMultipleLibraries;
+		let title = this._getString("zml-new-library-from-file-title");
+		let progress = null;
+		try {
+			let fileName = window.PathUtils.filename(ZML.Copy.firstPartPath(path));
+			let base = ((await ZML.Copy.readName(path)) || "").trim() || fileName.replace(/\.zotlib$/i, "") || fileName;
+			let name = base;
+			for (let n = 2; ZML.Libraries.nameExists(name); n++) {
+				name = `${base} ${n}`;
+			}
+			progress = this._openProgress(window, title);
+			let result = await ZML.Copy.open(path, name, {
+				onProgress: (done, total, phase) => progress.update(
+					done, total, this._getString("zml-copy-progress-open-" + phase, { name })
+				),
+				isCancelled: () => progress.cancelled,
+			});
+			progress.close();
+			progress = null;
+			await ZML.Tree.selectLibrary(window, result.library.libraryID);
+			let lines = [this._getString("zml-copy-opened", {
+				name, items: result.items, files: result.files,
+			})];
+			if (result.missingFiles) {
+				lines.push(this._getString("zml-copy-opened-missing", { missing: result.missingFiles }));
+			}
+			if (result.skippedLinked) {
+				lines.push(this._getString("zml-copy-opened-linked", { linked: result.skippedLinked }));
+			}
+			this._alert(window, title, lines.join("\n\n"));
+			return result.library;
+		}
+		catch (e) {
+			if (progress) {
+				progress.close();
+			}
+			if (e && e.code == "cancelled") {
+				return null;
+			}
+			ZML.Util.error(e);
+			this._alert(window, title, this._copyErrorText(e));
 			return null;
 		}
 	},

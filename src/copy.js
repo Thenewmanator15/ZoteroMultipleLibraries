@@ -495,6 +495,15 @@ ZoteroMultipleLibraries.Copy = {
 	},
 
 	/**
+	 * The name of the library a copy was saved from, without the full check
+	 *
+	 * @throws {Copy.Error} As readHeader(), for a file that is not a copy
+	 */
+	async readName(path) {
+		return (await this._inspect(path, { headerOnly: true })).header.name;
+	},
+
+	/**
 	 * readHeader(), also returning the keys of the stored attachments in the copy
 	 *
 	 * @param {Boolean} [options.headerOnly] - Read library.json and stop

@@ -9,6 +9,8 @@ zml-menu-new-library =
     .label = New Library…
 zml-menu-new-library-from-file =
     .label = New Library from File…
+zml-menu-save-library-copy =
+    .label = Save Library Copy…
 zml-menu-rename-library =
     .label = Rename Library…
 zml-menu-delete-library =
@@ -22,6 +24,57 @@ zml-new-library-default-name = My Second Library
 
 zml-new-library-from-file-title = New Library from File
 zml-new-library-from-file-unsupported = Zotero can’t read this file as a bibliography, so no library was made. To bring in a library from another app, use File → Import….
+
+## A whole-library copy (Save Library Copy…, and New Library from File… for a .zotlib file)
+
+zml-copy-save-title = Save Library Copy
+zml-copy-file-type = Zotero library copy
+zml-copy-cancel = Cancel
+zml-copy-progress-save-data = Reading “{ $name }”…
+zml-copy-progress-save-files = Copying the files of “{ $name }”…
+zml-copy-progress-open-check = Checking the copy…
+zml-copy-progress-open-data = Making “{ $name }”…
+zml-copy-progress-open-files = Putting the files in place…
+zml-copy-saved =
+    { $items ->
+        [one] Saved { $items } item
+       *[other] Saved { $items } items
+    } ({ $binned } in the Bin) and { $files ->
+        [one] { $files } file
+       *[other] { $files } files
+    }.
+zml-copy-saved-missing =
+    { $missing ->
+        [one] { $missing } file was not on this computer and is not in the copy.
+       *[other] { $missing } files were not on this computer and are not in the copy.
+    }
+zml-copy-saved-parts = The copy is in { $count } files that start with “{ $name }”. Keep them together in one folder.
+zml-copy-opened =
+    Opened “{ $name }”: { $items ->
+        [one] { $items } item
+       *[other] { $items } items
+    } and { $files ->
+        [one] { $files } file
+       *[other] { $files } files
+    }. It is only on this computer until you turn on syncing.
+zml-copy-opened-missing =
+    { $missing ->
+        [one] { $missing } file was not in the copy.
+       *[other] { $missing } files were not in the copy.
+    }
+zml-copy-opened-linked =
+    { $linked ->
+        [one] { $linked } linked file was left out, because Zotero only allows linked files in My Library.
+       *[other] { $linked } linked files were left out, because Zotero only allows linked files in My Library.
+    }
+zml-copy-error-format-newer = This copy was made by a newer version of the plugin. Update Zotero Multiple Libraries and try again.
+zml-copy-error-unknown-type = This copy was made by a newer Zotero (it has items of type “{ $detail }”). Update Zotero and try again.
+zml-copy-error-part-missing = “{ $detail }” is missing or incomplete. Put every file of the copy in the same folder and try again.
+zml-copy-error-damaged = “{ $detail }” is damaged, so no library was made.
+zml-copy-error-not-a-copy = This file is not a library copy.
+zml-copy-error-cannot-write = Zotero can’t save to “{ $detail }”.
+zml-copy-error-other = That didn’t work, and nothing was changed. { $error }
+
 zml-rename-library-title = Rename Library
 zml-rename-library-text = New name for “{ $name }”:
 
