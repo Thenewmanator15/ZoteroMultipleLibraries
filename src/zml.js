@@ -20,6 +20,7 @@ var ZoteroMultipleLibraries = {
 		"storage.js",
 		"shared.js",
 		"tree.js",
+		"copy.js",
 		"ui.js",
 	],
 
