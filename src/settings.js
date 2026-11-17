@@ -30,6 +30,9 @@ ZoteroMultipleLibraries.Settings = {
 			// not syncing, which Zotero's own check cannot report for a group
 			// the plugin manages
 			groupMissing: false,
+			// True while a library is being made from a library copy; a library
+			// that still has it at startup was left half made and is removed
+			copyIncomplete: false,
 			fileSync: {
 				// zotero: Zotero's normal behaviour for group libraries (Zotero storage,
 				//   following the Sync preference for group files) — the default

@@ -48,6 +48,12 @@ zml-copy-saved-missing =
         [one] { $missing } file was not on this computer and is not in the copy.
        *[other] { $missing } files were not on this computer and are not in the copy.
     }
+zml-copy-saved-linked =
+    { $linked ->
+        [one] { $linked } linked file can’t be kept: Zotero only allows linked files in My Library, so a library opened from this copy will not have it, or highlights made on it.
+       *[other] { $linked } linked files can’t be kept: Zotero only allows linked files in My Library, so a library opened from this copy will not have them, or highlights made on them.
+    }
+zml-copy-replace = “{ $name }” already exists. Replace it?
 zml-copy-saved-parts = The copy is in { $count } files that start with “{ $name }”. Keep them together in one folder.
 zml-copy-opened =
     Opened “{ $name }”: { $items ->
@@ -64,16 +70,22 @@ zml-copy-opened-missing =
     }
 zml-copy-opened-linked =
     { $linked ->
-        [one] { $linked } linked file was left out, because Zotero only allows linked files in My Library.
-       *[other] { $linked } linked files were left out, because Zotero only allows linked files in My Library.
-    }
+        [one] { $linked } linked file was left out
+       *[other] { $linked } linked files were left out
+    }{ $others ->
+        [0] {""}
+        [one] , with { $others } highlight or note on them
+       *[other] , with { $others } highlights or notes on them
+    }, because Zotero only allows linked files in My Library.
 zml-copy-error-format-newer = This copy was made by a newer version of the plugin. Update Zotero Multiple Libraries and try again.
 zml-copy-error-unknown-type = This copy was made by a newer Zotero (it has items of type “{ $detail }”). Update Zotero and try again.
+zml-copy-error-unknown-field = This copy has something this Zotero doesn’t know, so it was probably made by a newer Zotero. Update Zotero and try again. ({ $detail })
+zml-copy-error-in-the-way = “{ $detail }” is already in that folder and belongs to another copy. Choose another name or another folder.
 zml-copy-error-part-missing = “{ $detail }” is missing or incomplete. Put every file of the copy in the same folder and try again.
 zml-copy-error-damaged = “{ $detail }” is damaged, so no library was made.
 zml-copy-error-not-a-copy = This file is not a library copy.
 zml-copy-error-cannot-write = Zotero can’t save to “{ $detail }”.
-zml-copy-error-other = That didn’t work, and nothing was changed. { $error }
+zml-copy-error-other = That didn’t work, and nothing was kept. { $error }
 
 zml-rename-library-title = Rename Library
 zml-rename-library-text = New name for “{ $name }”:

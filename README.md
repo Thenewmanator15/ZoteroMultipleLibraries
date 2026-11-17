@@ -75,8 +75,8 @@ someone.
 
 | Kept | Not kept |
 |---|---|
-| Items of every kind, with their keys and dates | Sync and WebDAV settings, passwords |
-| Notes, with the pictures in them | Linked files (Zotero only allows them in My Library; the count is shown) |
+| Items of every kind, with their dates and (attachments apart) their keys | Sync and WebDAV settings, passwords |
+| Notes, with the pictures in them | Linked files and highlights on them (Zotero only allows linked files in My Library; the count is shown) |
 | Attachment files and snapshots | Files not downloaded to this computer (the count is shown) |
 | Highlights and other annotations | Who in a group created or last changed an item |
 | Collections and saved searches | The "My Publications" mark |
@@ -85,14 +85,18 @@ someone.
 | The Bin | |
 | The last page read | |
 
-One exception to "keys are kept": Zotero names an attachment's storage folder
-by the attachment's key alone, in whichever library it is. So when a copy is
-opened on a computer where one of its attachments' keys is already in use
-(the original library is there too, or the copy was opened before), that
-attachment gets a new key and everything that points to it follows. Other
-items keep their keys, and each item records the address of its original
-(`dc:replaces`), so Word documents that cite the original find the copy when
-the original is not on the computer.
+One exception to "keys are kept": attachments with a file always get a new
+key in the opened library. Zotero names an attachment's storage folder by the
+attachment's key alone, in whichever library it is, so two libraries holding
+an attachment with the same key would share one folder, and deleting either
+would delete the other's files. Highlights, pictures in notes and related
+links follow the new key. Every other item keeps its key, and each item
+records the address of its original (`dc:replaces`), so Word documents that
+cite the original find the copy when the original is not on the computer.
+
+Opening takes about 3 ms an item plus the time to copy the files, and Zotero
+stays usable meanwhile. If Zotero is closed before an open has finished, the
+half-made library is removed at the next start; open the copy again.
 
 ## Syncing
 

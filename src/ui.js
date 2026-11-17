@@ -282,6 +282,10 @@ ZoteroMultipleLibraries.UI = {
 		Services.prompt.alert(window, title, message);
 	},
 
+	_confirm(window, title, message) {
+		return Services.prompt.confirm(window, title, message);
+	},
+
 	/**
 	 * Import a file into a new library of its own, so that an import never
 	 * lands in whichever library happened to be selected. The library is
@@ -397,7 +401,8 @@ ZoteroMultipleLibraries.UI = {
 	 * What to tell the user when saving or opening a copy fails
 	 */
 	_copyErrorText(e) {
-		const CODES = ["format-newer", "unknown-type", "part-missing", "damaged", "not-a-copy", "cannot-write"];
+		const CODES = ["format-newer", "unknown-type", "unknown-field", "part-missing", "damaged",
+			"not-a-copy", "cannot-write", "in-the-way"];
 		if (e && CODES.includes(e.code)) {
 			return this._getString("zml-copy-error-" + e.code, { detail: e.detail || "" });
 		}
@@ -436,6 +441,15 @@ ZoteroMultipleLibraries.UI = {
 				if (!ZML.Copy.isCopyPath(path)) {
 					path += ".zotlib";
 				}
+				path = ZML.Copy.firstPartPath(path);
+				// The picker asked about the name as typed; ask again if the
+				// file that will really be written is another one
+				if (path != fp.file && await window.IOUtils.exists(path)
+						&& !this._confirm(window, title, this._getString(
+							"zml-copy-replace", { name: window.PathUtils.filename(path) }
+						))) {
+					return null;
+				}
 			}
 			progress = this._openProgress(window, title);
 			let result = await ZML.Copy.save(library.libraryID, path, {
@@ -451,6 +465,9 @@ ZoteroMultipleLibraries.UI = {
 			})];
 			if (result.missingFiles) {
 				lines.push(this._getString("zml-copy-saved-missing", { missing: result.missingFiles }));
+			}
+			if (result.linkedFiles) {
+				lines.push(this._getString("zml-copy-saved-linked", { linked: result.linkedFiles }));
 			}
 			let pieces = result.parts.length + result.loose.length;
 			if (pieces > 1) {
@@ -500,7 +517,13 @@ ZoteroMultipleLibraries.UI = {
 			});
 			progress.close();
 			progress = null;
-			await ZML.Tree.selectLibrary(window, result.library.libraryID);
+			try {
+				await ZML.Tree.selectLibrary(window, result.library.libraryID);
+			}
+			catch (e) {
+				// The library is made; not being able to show it is not a failure
+				ZML.Util.error(e);
+			}
 			let lines = [this._getString("zml-copy-opened", {
 				name, items: result.items, files: result.files,
 			})];
@@ -508,7 +531,9 @@ ZoteroMultipleLibraries.UI = {
 				lines.push(this._getString("zml-copy-opened-missing", { missing: result.missingFiles }));
 			}
 			if (result.skippedLinked) {
-				lines.push(this._getString("zml-copy-opened-linked", { linked: result.skippedLinked }));
+				lines.push(this._getString("zml-copy-opened-linked", {
+					linked: result.skippedLinked, others: result.skippedWithLinked,
+				}));
 			}
 			this._alert(window, title, lines.join("\n\n"));
 			return result.library;

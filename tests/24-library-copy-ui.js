@@ -55,13 +55,23 @@ try {
 		one: ZML.Util.getString("zml-copy-saved", { items: 1, binned: 0, files: 1 }),
 		many: ZML.Util.getString("zml-copy-saved", { items: 1204, binned: 12, files: 870 }),
 		missing: ZML.Util.getString("zml-copy-saved-missing", { missing: 37 }),
+		linkedAlone: ZML.Util.getString("zml-copy-opened-linked", { linked: 1, others: 0 }),
+		linkedWith: ZML.Util.getString("zml-copy-opened-linked", { linked: 2, others: 3 }),
+		savedLinked: ZML.Util.getString("zml-copy-saved-linked", { linked: 2 }),
+		inTheWay: ZML.UI._copyErrorText({ code: "in-the-way", detail: "X.zotlib.002" }),
+		other: ZML.UI._copyErrorText(new Error("boom")),
 	};
 	// Fluent wraps placeables in direction marks; compare without them
 	let plain = t => String(t).replace(/[⁨⁩]/g, "");
 	out.stringsPass = out.strings.menu == "Save Library Copy…" && out.strings.title == "Save Library Copy"
 		&& plain(out.strings.one) == "Saved 1 item (0 in the Bin) and 1 file."
 		&& plain(out.strings.many).replace(/[,  ]/g, "") == "Saved 1204 items (12 in the Bin) and 870 files."
-		&& plain(out.strings.missing) == "37 files were not on this computer and are not in the copy.";
+		&& plain(out.strings.missing) == "37 files were not on this computer and are not in the copy."
+		&& plain(out.strings.linkedAlone) == "1 linked file was left out, because Zotero only allows linked files in My Library."
+		&& plain(out.strings.linkedWith) == "2 linked files were left out, with 3 highlights or notes on them, because Zotero only allows linked files in My Library."
+		&& plain(out.strings.savedLinked).startsWith("2 linked files can’t be kept:")
+		&& plain(out.strings.inTheWay) == "“X.zotlib.002” is already in that folder and belongs to another copy. Choose another name or another folder."
+		&& plain(out.strings.other) == "That didn’t work, and nothing was kept. boom";
 
 	// ---- Save Library Copy…
 	let saved = await ZML.UI.saveLibraryCopy(window, A, copyPath);

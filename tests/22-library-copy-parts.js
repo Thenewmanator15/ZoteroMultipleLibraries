@@ -11,7 +11,7 @@ async function clean() {
 }
 let tmp = PathUtils.join(PathUtils.tempDir, "zml-copy-22");
 let copyPath = PathUtils.join(tmp, "CP Parts.zotlib");
-let caps = { bytes: Copy.PART_MAX_BYTES, files: Copy.PART_MAX_FILES };
+let caps = { bytes: Copy.PART_MAX_BYTES, files: Copy.PART_MAX_FILES, batch: Copy.BATCH_FILES, move: Copy._move };
 let names = async () => (await IOUtils.getChildren(tmp)).map(p => PathUtils.filename(p)).filter(n => n.startsWith("CP Parts.zotlib")).sort();
 let entryCount = (path) => {
 	let zr = Components.classes["@mozilla.org/libjar/zip-reader;1"].createInstance(Components.interfaces.nsIZipReader);
@@ -119,6 +119,76 @@ try {
 	out.single.opened = JSON.stringify(await hashes(opened3.library.libraryID)) == JSON.stringify(original);
 	out.singlePass = single.parts.length == 1 && out.single.files.join() == "CP Parts.zotlib" && out.single.opened;
 
+	await ZML.Libraries.erase(opened3.library);
+
+	// ---- a part's name already taken by a file of some other copy: refused, that file untouched
+	Copy.PART_MAX_BYTES = 8192;
+	let otherDir = PathUtils.join(tmp, "other");
+	await IOUtils.makeDirectory(otherDir);
+	let stranger = PathUtils.join(otherDir, "New.zotlib.002");
+	await IOUtils.writeUTF8(stranger, "another copy's second part");
+	out.inTheWay = await code(() => Copy.save(A.libraryID, PathUtils.join(otherDir, "New.zotlib")));
+	out.inTheWayLeft = (await IOUtils.getChildren(otherDir)).map(p => PathUtils.filename(p)).sort();
+	out.inTheWayPass = out.inTheWay == "in-the-way:New.zotlib.002" && out.inTheWayLeft.join() == "New.zotlib.002"
+		&& (await IOUtils.readUTF8(stranger)) == "another copy's second part";
+
+	// ---- a rename failing half way: the copy that was there is put back exactly
+	let keepDir = PathUtils.join(tmp, "keep");
+	await IOUtils.makeDirectory(keepDir);
+	let keepPath = PathUtils.join(keepDir, "Keep.zotlib");
+	let first = await Copy.save(A.libraryID, keepPath);
+	let sizesBefore = [];
+	for (let f of [...first.parts, ...first.loose]) {
+		sizesBefore.push(PathUtils.filename(f) + ":" + (await IOUtils.stat(f)).size + ":" + await Zotero.Utilities.Internal.md5Async(f));
+	}
+	let moves = 0, total = 2 * (first.parts.length + first.loose.length);
+	Copy._move = (from, to) => {
+		moves++;
+		if (moves == total) {
+			throw new Error("simulated: the last file could not be renamed");
+		}
+		return IOUtils.move(from, to);
+	};
+	out.renameFailed = await code(() => Copy.save(A.libraryID, keepPath));
+	Copy._move = caps.move;
+	let sizesAfter = [];
+	for (let f of [...first.parts, ...first.loose]) {
+		sizesAfter.push((await IOUtils.exists(f))
+			? PathUtils.filename(f) + ":" + (await IOUtils.stat(f)).size + ":" + await Zotero.Utilities.Internal.md5Async(f)
+			: PathUtils.filename(f) + ":GONE");
+	}
+	out.rollback = {
+		moves, total,
+		same: sizesBefore.join() == sizesAfter.join(),
+		left: (await IOUtils.getChildren(keepDir)).map(p => PathUtils.filename(p)).filter(n => /\.(saving|replaced)$/.test(n)),
+		stillOpens: await code(() => Copy.readHeader(keepPath)),
+	};
+	out.rollbackPass = out.renameFailed.includes("simulated") && moves == total && out.rollback.same
+		&& !out.rollback.left.length && out.rollback.stillOpens == "no error";
+
+	// ---- a file that goes while the copy is being saved is counted, not fatal
+	Copy.PART_MAX_BYTES = caps.bytes;
+	Copy.BATCH_FILES = 1;
+	let victim = (await Zotero.Items.getAll(A.libraryID, false, true)).find(i => i.attachmentFilename == "f5.bin");
+	let victimPath = await victim.getFilePathAsync();
+	let deleted = false;
+	let goneSave = await Copy.save(A.libraryID, PathUtils.join(tmp, "Gone.zotlib"), {
+		onProgress: (d, t, phase) => {
+			if (phase == "files" && !deleted) {
+				deleted = true;
+				Zotero.File.pathToFile(victimPath).remove(false);
+			}
+		},
+	});
+	Copy.BATCH_FILES = caps.batch;
+	let goneOpen = await Copy.open(PathUtils.join(tmp, "Gone.zotlib"), "CP Parts D");
+	out.gone = {
+		deleted, saved: [goneSave.files, goneSave.missingFiles], opened: [goneOpen.files, goneOpen.missingFiles],
+		header: (await Copy.readHeader(PathUtils.join(tmp, "Gone.zotlib"))).counts,
+	};
+	out.gonePass = deleted && goneSave.files == 6 && goneSave.missingFiles == 1
+		&& goneOpen.files == 6 && goneOpen.missingFiles == 1 && out.gone.header.files == 6 && out.gone.header.missingFiles == 1;
+
 	out.paths = {
 		first: Copy.firstPartPath("C:\\x\\Thesis.zotlib.002"),
 		same: Copy.firstPartPath("C:\\x\\Thesis.zotlib"),
@@ -127,7 +197,8 @@ try {
 	out.pathsPass = out.paths.first == "C:\\x\\Thesis.zotlib" && out.paths.same == "C:\\x\\Thesis.zotlib"
 		&& out.paths.is.join() == "true,true,false,false";
 
-	out.pass = out.splitPass && out.missingPass && out.countPass && out.singlePass && out.pathsPass;
+	out.pass = out.splitPass && out.missingPass && out.countPass && out.singlePass && out.pathsPass
+		&& out.inTheWayPass && out.rollbackPass && out.gonePass;
 }
 catch (e) {
 	out.error = String(e) + "\n" + (e.stack || "").slice(0, 900);
@@ -135,6 +206,8 @@ catch (e) {
 finally {
 	Copy.PART_MAX_BYTES = caps.bytes;
 	Copy.PART_MAX_FILES = caps.files;
+	Copy.BATCH_FILES = caps.batch;
+	Copy._move = caps.move;
 	await clean();
 	await IOUtils.remove(tmp, { recursive: true, ignoreAbsent: true });
 }

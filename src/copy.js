@@ -15,11 +15,13 @@
  * Parts exist because Zotero cannot open a zip over 2 GB, and its zip writer
  * makes one without complaint.
  *
- * Every object keeps its key when a copy is opened, with one exception. Zotero
- * names an attachment's storage folder by the key alone, whichever library the
- * attachment is in, so a stored attachment whose key is already in use on this
- * computer (the original is here too, or the copy was opened before) gets a
- * new key, and everything that refers to it follows.
+ * Every object keeps its key when a copy is opened, except stored attachments.
+ * Zotero names an attachment's storage folder by the key alone, whichever
+ * library the attachment is in, so two libraries holding an attachment with
+ * the same key share one folder, and deleting either deletes the other's
+ * files. The original may be on this computer now or arrive later (a sync, a
+ * group joined), so a stored attachment always gets a new key when a copy is
+ * opened, and everything that refers to it follows.
  */
 
 ZoteroMultipleLibraries.Copy = {
@@ -111,6 +113,21 @@ ZoteroMultipleLibraries.Copy = {
 		}
 	},
 
+	async _readable(path) {
+		try {
+			await this._IOUtils.read(path, { maxBytes: 1 });
+			return true;
+		}
+		catch (e) {
+			return false;
+		}
+	},
+
+	// A seam for tests: the rename that puts a finished file in place
+	_move(from, to) {
+		return this._IOUtils.move(from, to);
+	},
+
 	// Bytes one stored entry adds to a zip: local header, central directory
 	// record, the name twice, and room for the timestamp fields
 	_entryOverhead(entry) {
@@ -174,8 +191,13 @@ ZoteroMultipleLibraries.Copy = {
 		if (await IO.exists(path)) {
 			try {
 				let old = await this._inspect(path, { headerOnly: true });
+				// Only names this copy would give its own files: a renamed first
+				// part must not lay claim to another copy's parts
+				let lower = base.toLowerCase() + ".";
 				oldFiles = [...old.header.parts, ...old.header.loose]
-					.map(f => f && f.name).filter(n => this._plainName(n));
+					.map(f => f && f.name)
+					.filter(n => this._plainName(n) && n.toLowerCase().startsWith(lower)
+						&& /^(\d{3}|[A-Z0-9]{8}\..+)$/.test(n.slice(lower.length)));
 			}
 			catch (e) {}
 		}
@@ -239,18 +261,30 @@ ZoteroMultipleLibraries.Copy = {
 			let files = [];
 			let fileCount = 0;
 			let missingFiles = 0;
+			let linkedFiles = 0;
 			for (let item of items) {
+				if (item.isAttachment() && item.attachmentLinkMode == Zotero.Attachments.LINK_MODE_LINKED_FILE) {
+					linkedFiles++;
+				}
 				if (!item.isStoredFileAttachment()) {
 					continue;
 				}
 				check();
 				let storageDir = Zotero.Attachments.getStorageDirectory(item).path;
-				if (!(await item.getFilePathAsync()) || !(await IO.exists(storageDir))) {
+				let mainPath = await item.getFilePathAsync();
+				if (!mainPath || !(await IO.exists(storageDir))) {
 					missingFiles++;
 					continue;
 				}
 				for (let f of await this._listFiles(storageDir)) {
-					files.push({ key: item.key, entry: `files/${item.key}/${f.rel}`, path: f.path, size: f.size });
+					files.push({
+						key: item.key,
+						entry: `files/${item.key}/${f.rel}`,
+						path: f.path,
+						size: f.size,
+						// The attachment's own file, as against what Zotero keeps beside it
+						main: f.path == mainPath,
+					});
 				}
 				fileCount++;
 			}
@@ -291,8 +325,9 @@ ZoteroMultipleLibraries.Copy = {
 				batchBytes = 0;
 				let queued = [];
 				for (let f of current) {
-					// A file that has gone since it was listed is reported, not an error
-					if (!(await IO.exists(f.path))) {
+					// A file that has gone or can't be read since it was listed is
+					// reported, not an error
+					if (!(await this._readable(f.path))) {
 						f.gone = true;
 						continue;
 					}
@@ -318,11 +353,10 @@ ZoteroMultipleLibraries.Copy = {
 					catch (e) {
 						// One unreadable file fails the whole batch: add what is left one by one
 						for (let f of queued) {
-							if (zw.hasEntry(f.entry)) {
-								continue;
-							}
 							try {
-								zw.addEntryFile(f.entry, NONE, Zotero.File.pathToFile(f.path), false);
+								if (!zw.hasEntry(f.entry)) {
+									zw.addEntryFile(f.entry, NONE, Zotero.File.pathToFile(f.path), false);
+								}
 							}
 							catch (e2) {
 								f.gone = true;
@@ -368,7 +402,7 @@ ZoteroMultipleLibraries.Copy = {
 			let loosePaths = [];
 			for (let f of loose) {
 				check();
-				if (!(await IO.exists(f.path))) {
+				if (!(await this._readable(f.path))) {
 					f.gone = true;
 					continue;
 				}
@@ -376,12 +410,18 @@ ZoteroMultipleLibraries.Copy = {
 				let dest = P.join(dir, name);
 				made.push(saving(dest));
 				await IO.copy(f.path, saving(dest));
-				looseInfo.push({ key: f.key, entry: f.entry, name, bytes: f.size });
+				looseInfo.push({
+					key: f.key,
+					entry: f.entry,
+					name,
+					bytes: (await IO.stat(saving(dest))).size,
+					md5: await Zotero.Utilities.Internal.md5Async(saving(dest)),
+				});
 				loosePaths.push(dest);
 				done += f.size;
 				onProgress(done, totalBytes, "files");
 			}
-			let goneKeys = new Set(files.filter(f => f.gone).map(f => f.key));
+			let goneKeys = new Set(files.filter(f => f.gone && f.main).map(f => f.key));
 			fileCount -= goneKeys.size;
 			missingFiles += goneKeys.size;
 
@@ -409,6 +449,7 @@ ZoteroMultipleLibraries.Copy = {
 					binned,
 					files: fileCount,
 					missingFiles,
+					linkedFiles,
 				},
 				itemChunks: chunkNames,
 				parts: partInfo,
@@ -433,23 +474,52 @@ ZoteroMultipleLibraries.Copy = {
 			bytes += looseInfo.reduce((sum, f) => sum + f.bytes, 0);
 			check();
 
-			// ---- only now do the files get their real names
-			for (let p of [...partPaths, ...loosePaths]) {
-				await IO.move(saving(p), p);
+			// ---- only now do the files get their real names, all of them or none
+			let targets = [...partPaths, ...loosePaths];
+			let mine = new Set([base, ...oldFiles].map(n => n.toLowerCase()));
+			for (let p of targets) {
+				// Never write over a file that the copy being replaced does not own
+				if (!mine.has(P.filename(p).toLowerCase()) && await IO.exists(p)) {
+					throw new this.Error("in-the-way", P.filename(p));
+				}
+			}
+			let replaced = p => p + ".replaced";
+			let aside = []; // the older copy's files, moved out of the way
+			let placed = []; // the new copy's files, in place
+			try {
+				for (let name of [base, ...oldFiles]) {
+					let p = P.join(dir, name);
+					if (await IO.exists(p)) {
+						await this._move(p, replaced(p));
+						aside.push(p);
+					}
+				}
+				// The first part names the others, so it goes last
+				for (let p of [...targets.slice(1), targets[0]]) {
+					await this._move(saving(p), p);
+					placed.push(p);
+				}
+			}
+			catch (e) {
+				// Put the older copy back exactly as it was
+				for (let p of placed) {
+					await IO.remove(p, { ignoreAbsent: true }).catch(e2 => Zotero.logError(e2));
+				}
+				for (let p of aside) {
+					await IO.move(replaced(p), p).catch(e2 => Zotero.logError(e2));
+				}
+				throw e;
 			}
 			made = [];
-			// Parts and loose files of the older copy that this one does not use
-			let keep = new Set([...partPaths, ...loosePaths].map(p => P.filename(p).toLowerCase()));
-			for (let name of oldFiles) {
-				if (!keep.has(name.toLowerCase())) {
-					await IO.remove(P.join(dir, name), { ignoreAbsent: true });
-				}
+			for (let p of aside) {
+				await IO.remove(replaced(p), { ignoreAbsent: true }).catch(e => Zotero.logError(e));
 			}
 			return {
 				items: items.length,
 				binned,
 				files: fileCount,
 				missingFiles,
+				linkedFiles,
 				bytes,
 				parts: partPaths,
 				loose: loosePaths,
@@ -491,7 +561,8 @@ ZoteroMultipleLibraries.Copy = {
 	 * @param {Object} [options]
 	 * @return {Promise<Object>} The header from library.json
 	 * @throws {Copy.Error} code "not-a-copy", "format-newer", "part-missing",
-	 *     "damaged" or "unknown-type"; `detail` names the file or the type
+	 *     "damaged", "unknown-type" or "unknown-field"; `detail` names the file,
+	 *     the type or the field
 	 */
 	async readHeader(path, options = {}) {
 		return (await this._inspect(path, options)).header;
@@ -510,7 +581,7 @@ ZoteroMultipleLibraries.Copy = {
 	 * readHeader(), also returning the keys of the stored attachments in the copy
 	 *
 	 * @param {Boolean} [options.headerOnly] - Read library.json and stop
-	 * @return {Promise<Object>} { header, storedKeys }
+	 * @return {Promise<Object>} { header, storedKeys, allKeys }
 	 */
 	async _inspect(path, { onProgress = () => {}, isCancelled = () => false, headerOnly = false } = {}) {
 		const IO = this._IOUtils, P = this._PathUtils;
@@ -548,7 +619,7 @@ ZoteroMultipleLibraries.Copy = {
 				throw new this.Error("damaged", P.filename(path));
 			}
 			if (headerOnly) {
-				return { header, storedKeys: [] };
+				return { header, storedKeys: [], allKeys: [] };
 			}
 
 			// Every part and loose file is there, whole
@@ -559,6 +630,15 @@ ZoteroMultipleLibraries.Copy = {
 				let p = P.join(dir, f.name);
 				if (!(await IO.exists(p)) || (await IO.stat(p)).size != f.bytes) {
 					throw new this.Error("part-missing", f.name);
+				}
+			}
+			for (let f of header.loose) {
+				// A loose file has no zip around it to check it
+				if (f.md5 && await Zotero.Utilities.Internal.md5Async(P.join(dir, f.name)) != f.md5) {
+					throw new this.Error("damaged", f.name);
+				}
+				if (isCancelled()) {
+					throw new this.Error("cancelled");
 				}
 			}
 
@@ -610,6 +690,7 @@ ZoteroMultipleLibraries.Copy = {
 				}
 			}
 			let storedKeys = [];
+			let allKeys = [];
 			let seen = new Set();
 			for (let name of header.itemChunks) {
 				let chunk = await this._readEntryJSON(first, name, tmp);
@@ -624,12 +705,25 @@ ZoteroMultipleLibraries.Copy = {
 					if (!Zotero.ItemTypes.getID(json.itemType)) {
 						throw new this.Error("unknown-type", String(json.itemType));
 					}
+					// A field this Zotero does not know: found here, on an item that
+					// is never saved, and not after the library has been made
+					try {
+						let trial = Object.assign({}, json);
+						for (let field of ["parentItem", "collections", "relations", "inPublications", "md5", "mtime"]) {
+							delete trial[field];
+						}
+						new Zotero.Item().fromJSON(trial, { strict: true });
+					}
+					catch (e) {
+						throw new this.Error("unknown-field", String(e && e.message || e));
+					}
 					if (json.itemType == "attachment" && this.STORED_LINK_MODES.includes(json.linkMode)) {
 						storedKeys.push(json.key);
 					}
+					allKeys.push(json.key);
 				}
 			}
-			return { header, storedKeys };
+			return { header, storedKeys, allKeys };
 		}
 		finally {
 			this._closeReaders(open);
@@ -660,42 +754,70 @@ ZoteroMultipleLibraries.Copy = {
 	},
 
 	/**
-	 * New keys for the stored attachments of a copy whose keys, and so whose
-	 * storage folders, are already in use on this computer
+	 * A new key for every stored attachment of a copy (see the top of this
+	 * file), in use nowhere on this computer and nowhere in the copy
 	 *
 	 * @param {String[]} storedKeys
+	 * @param {String[]} allKeys - Every item key in the copy
 	 * @return {Promise<Map<String, String>>} old key -> new key
 	 */
-	async _keysToChange(storedKeys) {
-		let taken = new Set();
-		for (let start = 0; start < storedKeys.length; start += 500) {
-			let slice = storedKeys.slice(start, start + 500);
-			let rows = await Zotero.DB.columnQueryAsync(
-				`SELECT DISTINCT key FROM items WHERE key IN (${slice.map(() => "?").join(",")})`, slice
-			);
-			for (let key of rows) {
-				taken.add(key);
-			}
-		}
-		let all = new Set(storedKeys);
+	async _newKeys(storedKeys, allKeys) {
+		let taken = new Set(allKeys);
 		let rekey = new Map();
 		for (let key of storedKeys) {
-			let folder = Zotero.Attachments.getStorageDirectoryByLibraryAndKey(0, key).path;
-			if (!taken.has(key) && !(await this._IOUtils.exists(folder))) {
-				continue;
-			}
 			let fresh;
 			do {
 				fresh = Zotero.DataObjectUtilities.generateKey();
 			}
-			while (all.has(fresh)
+			while (taken.has(fresh)
 				|| await Zotero.DB.valueQueryAsync("SELECT COUNT(*) FROM items WHERE key=?", fresh)
 				|| await this._IOUtils.exists(Zotero.Attachments.getStorageDirectoryByLibraryAndKey(0, fresh).path));
-			all.add(fresh);
+			taken.add(fresh);
 			rekey.set(key, fresh);
 		}
 		return rekey;
 	},
+
+	/**
+	 * Libraries that an open was still making when Zotero quit or crashed:
+	 * remove them, so that half a library is never taken for a whole one.
+	 * The copy they came from is untouched and can be opened again.
+	 *
+	 * @return {Promise<String[]>} Names of the libraries removed
+	 */
+	async removeIncomplete() {
+		const ZML = ZoteroMultipleLibraries;
+		let removed = [];
+		for (let library of ZML.Libraries.getLocal()) {
+			if (!ZML.Settings.get(library.libraryID).copyIncomplete || this._opening.has(library.libraryID)) {
+				continue;
+			}
+			try {
+				// Zotero's own deletion leaves the folders of pictures in notes behind
+				let keys = await Zotero.DB.columnQueryAsync(
+					"SELECT key FROM items JOIN itemAttachments USING (itemID) WHERE libraryID=? AND linkMode=?",
+					[library.libraryID, Zotero.Attachments.LINK_MODE_EMBEDDED_IMAGE]
+				);
+				let name = library.name;
+				await ZML.Libraries.erase(library);
+				for (let key of keys) {
+					await this._IOUtils.remove(
+						Zotero.Attachments.getStorageDirectoryByLibraryAndKey(0, key).path,
+						{ recursive: true, ignoreAbsent: true }
+					);
+				}
+				removed.push(name);
+				ZML.Util.log(`removed "${name}", left half made by an interrupted open of a library copy`);
+			}
+			catch (e) {
+				Zotero.logError(e);
+			}
+		}
+		return removed;
+	},
+
+	// Libraries being made by open() right now
+	_opening: new Set(),
 
 	/**
 	 * Open a copy as a new library of its own. If anything fails, or the user
@@ -706,7 +828,8 @@ ZoteroMultipleLibraries.Copy = {
 	 * @param {Object} [options]
 	 * @param {Function} [options.onProgress] - (done, total, phase), phase "check", "data" or "files"
 	 * @param {Function} [options.isCancelled]
-	 * @return {Promise<Object>} { library, items, files, missingFiles, skippedLinked }
+	 * @return {Promise<Object>} { library, items, files, missingFiles,
+	 *     skippedLinked, skippedWithLinked, rekeyed }
 	 */
 	async open(path, name, { onProgress = () => {}, isCancelled = () => false } = {}) {
 		const ZML = ZoteroMultipleLibraries;
@@ -718,11 +841,16 @@ ZoteroMultipleLibraries.Copy = {
 				throw new this.Error("cancelled");
 			}
 		};
-		let { header, storedKeys } = await this._inspect(path, { onProgress, isCancelled });
+		let { header, storedKeys, allKeys } = await this._inspect(path, { onProgress, isCancelled });
 		check();
-		let rekey = await this._keysToChange(storedKeys);
+		let rekey = await this._newKeys(storedKeys, allKeys);
 		let library = await ZML.Libraries.create(name);
 		let libraryID = library.libraryID;
+		this._opening.add(libraryID);
+		// If Zotero quits before this is cleared, the next start removes the library
+		await ZML.Settings.update(libraryID, (config) => {
+			config.copyIncomplete = true;
+		});
 		let madeDirs = new Set();
 		let open = [];
 		let tmp = await this._tempDir();
@@ -733,11 +861,15 @@ ZoteroMultipleLibraries.Copy = {
 			let source = header.sourceLibraryURI;
 			let target = Zotero.URI.getLibraryURI(libraryID);
 			let replaces = Zotero.Relations.replacedItemPredicate;
+			let related = Zotero.Relations.relatedItemPredicate;
 			let relationsFor = (json) => {
 				let out = {};
 				for (let [predicate, value] of Object.entries(json.relations || {})) {
 					out[predicate] = (Array.isArray(value) ? value : [value]).map((uri) => {
-						if (!source || typeof uri != "string" || !uri.startsWith(source + "/")) {
+						// Only "related" links are between items of this library; a
+						// record of what an item replaced, say, must stay as it is
+						if (predicate != related || !source || typeof uri != "string"
+								|| !uri.startsWith(source + "/")) {
 							return uri;
 						}
 						let m = /^\/items\/([A-Z0-9]{8})$/.exec(uri.slice(source.length));
@@ -748,7 +880,9 @@ ZoteroMultipleLibraries.Copy = {
 				}
 				// A link to the original finds the copy when the original is not on
 				// this computer (Word citations are looked up this way)
-				if (source) {
+				// (not when the new library has the address the old one had, and
+				// the item its old key: it would replace itself)
+				if (source && (source != target || rekey.has(json.key))) {
 					out[replaces] = [...(out[replaces] || []), `${source}/items/${json.key}`];
 				}
 				return out;
@@ -818,7 +952,16 @@ ZoteroMultipleLibraries.Copy = {
 			let unloadedKeys = new Set();
 			let loadSaved = async () => {
 				for (let start = 0; start < unloadedIDs.length; start += 500) {
-					await Zotero.Items.loadAll(libraryID, unloadedIDs.slice(start, start + 500));
+					let ids = unloadedIDs.slice(start, start + 500);
+					// Zotero leaves a row behind when an item in My Publications is
+					// deleted for good, and a new item that later gets the same number
+					// is then taken to be in My Publications, which outside My Library
+					// makes it impossible to save. None of these items can be in My
+					// Publications, so any such row is a leftover.
+					await Zotero.DB.queryAsync(
+						`DELETE FROM publicationsItems WHERE itemID IN (${ids.map(id => parseInt(id)).join(",")})`
+					);
+					await Zotero.Items.loadAll(libraryID, ids);
 				}
 				unloadedIDs = [];
 				unloadedKeys.clear();
@@ -930,7 +1073,7 @@ ZoteroMultipleLibraries.Copy = {
 					return;
 				}
 				if (!madeDirs.has(dest.storageDir)) {
-					// Never a folder that was here before (see _keysToChange)
+					// Never a folder that was here before (see _newKeys)
 					if (await IO.exists(dest.storageDir)) {
 						throw new this.Error("folder-in-use", dest.key);
 					}
@@ -956,9 +1099,15 @@ ZoteroMultipleLibraries.Copy = {
 					if (entry.endsWith("/")) {
 						continue;
 					}
+					let info = zr.getEntry(entry);
+					// A symbolic link in a zip could lead a later entry outside the
+					// storage folder; a copy this plugin wrote has none
+					if ((info.permissions & 0o170000) == 0o120000) {
+						continue;
+					}
 					await place(entry, async (dest) => {
 						zr.extract(entry, Zotero.File.pathToFile(dest));
-						since += zr.getEntry(entry).realSize;
+						since += info.realSize;
 					});
 					if (since > this.BATCH_BYTES) {
 						since = 0;
@@ -981,6 +1130,16 @@ ZoteroMultipleLibraries.Copy = {
 			if (Array.isArray(tagColors) && tagColors.length) {
 				await Zotero.SyncedSettings.set(libraryID, "tagColors", tagColors);
 			}
+			check();
+			await Zotero.Notifier.commit(queue);
+			let stored = (await Zotero.Items.getAll(libraryID, false, true))
+				.filter(item => item.isStoredFileAttachment());
+			await ZML.Settings.update(libraryID, (config) => {
+				config.copyIncomplete = false;
+			});
+			// From here on the library stays. Last pages read are kept by Zotero
+			// in My Library's settings, so they are written only now, when
+			// nothing can undo the library any more.
 			for (let [key, page] of Object.entries(data.lastPages || {})) {
 				let item = Zotero.Items.getByLibraryAndKey(libraryID, rekey.get(key) || key);
 				if (item && item.isFileAttachment()) {
@@ -992,11 +1151,6 @@ ZoteroMultipleLibraries.Copy = {
 					}
 				}
 			}
-			check();
-			await Zotero.Notifier.commit(queue);
-
-			let stored = (await Zotero.Items.getAll(libraryID, false, true))
-				.filter(item => item.isStoredFileAttachment());
 			this._indexLater(stored.filter(item => withFile.has(item.key)).map(item => item.id));
 			return {
 				library,
@@ -1004,6 +1158,7 @@ ZoteroMultipleLibraries.Copy = {
 				files: withFile.size,
 				missingFiles: stored.length - withFile.size,
 				skippedLinked,
+				skippedWithLinked: skipped.size - skippedLinked,
 				rekeyed: rekey.size,
 			};
 		}
@@ -1026,6 +1181,7 @@ ZoteroMultipleLibraries.Copy = {
 			throw e;
 		}
 		finally {
+			this._opening.delete(libraryID);
 			this._closeReaders(open);
 			await IO.remove(tmp, { recursive: true, ignoreAbsent: true });
 		}

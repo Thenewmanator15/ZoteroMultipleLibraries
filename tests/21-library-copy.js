@@ -19,7 +19,9 @@ try {
 	if (!Zotero.Users.getCurrentUserID()) {
 		await Zotero.Users.setCurrentUserID(1);
 	}
-	let myLibraryBefore = (await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false, true)).length;
+	let userItems = async () => (await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false, true))
+		.map(i => [i.key, i.dateModified, i.version, i.synced].join("/")).sort().join(";");
+	let myLibraryBefore = await userItems();
 	let A = await ZML.Libraries.create("CP A");
 	let lib = A.libraryID;
 
@@ -59,6 +61,20 @@ try {
 	let binSearch = new Zotero.Search(); binSearch.libraryID = lib; binSearch.name = "Binned search"; binSearch.addCondition("title", "contains", "x"); binSearch.deleted = true; await binSearch.saveTx();
 	await Zotero.Tags.setColor(lib, "methods", "#FF6666", 0);
 	await att.setAttachmentLastPageIndex(0);
+	// a related link to an attachment, and records of what the book replaced
+	att.addRelatedItem(art); await att.saveTx({ skipDateModifiedUpdate: true });
+	art.addRelatedItem(att); await art.saveTx();
+	const MERGED = ["http://zotero.org/users/999/items/OLDOLD11", `${Zotero.URI.getLibraryURI(lib)}/items/MERGED99`];
+	for (let uri of MERGED) {
+		book.addRelation(Zotero.Relations.replacedItemPredicate, uri);
+	}
+	await book.saveTx({ skipDateModifiedUpdate: true });
+	// sync settings and a password, none of which may travel
+	await ZML.Settings.update(lib, (c) => {
+		c.fileSync.mode = "webdav"; c.fileSync.useMain = false; c.fileSync.scheme = "https";
+		c.fileSync.url = "secret-host.invalid/secret-folder/"; c.fileSync.username = "secretuser";
+	});
+	await ZML.Storage.setPassword(lib, "secretuser", "secretpass");
 
 	let describe = async (library) => {
 		let id = library.libraryID;
@@ -119,6 +135,12 @@ try {
 			entryNames.push(e.replace(/^files\/[A-Z0-9]{8}\//, ""));
 		}
 	}
+	let everyJSON = "";
+	for (let name of ["library.json", "data.json", "items-0001.json"]) {
+		let file = PathUtils.join(tmp, "x-" + name);
+		zr.extract(name, Zotero.File.pathToFile(file));
+		everyJSON += await IOUtils.readUTF8(file);
+	}
 	zr.close();
 	let header = JSON.parse(await IOUtils.readUTF8(headerFile));
 	out.saved = {
@@ -140,10 +162,12 @@ try {
 		&& header.counts.items == itemTotal && header.counts.collections == 3 && header.counts.searches == 2
 		&& header.counts.binned == 1 && header.counts.files == 2 && header.counts.missingFiles == 1
 		&& header.parts.length == 0 && header.loose.length == 0 && header.itemChunks.join() == "items-0001.json"
-		&& !JSON.stringify(header).includes("password") && !JSON.stringify(header).includes("webdav");
+		&& saved.linkedFiles == 0 && header.counts.linkedFiles == 0
+		// nothing of the library's sync settings is anywhere in the copy
+		&& everyJSON.includes("CP book") && !/secret/i.test(everyJSON);
 
-	// ---- open beside the original: stored attachments get new keys, since
-	// Zotero names an attachment's folder by its key alone
+	// ---- open beside the original: stored attachments always get new keys,
+	// since Zotero names an attachment's folder by its key alone
 	const CHANGES = ["pdfPath", "storedKeys"];
 	let read = await ZML.Copy.readHeader(copyPath);
 	let phases = [];
@@ -174,8 +198,15 @@ try {
 		replacedFinds: replaced.map(i => i.libraryID == B.libraryID && i.id == bBook.id),
 		replacedPdfFinds: replacedPdf.map(i => i.id == bPdf.id),
 		relatedPointsInside: JSON.stringify(bBook.toJSON().relations["dc:relation"]) == JSON.stringify([Zotero.URI.getItemURI(bItems.find(i => i.isRegularItem() && i.getField("title") == "CP article"))]),
-		myLibraryUntouched: (await Zotero.Items.getAll(Zotero.Libraries.userLibraryID, false, true)).length == myLibraryBefore,
+		myLibraryUntouched: (await userItems()) == myLibraryBefore,
 		sourceUnchanged: before == await fingerprint(),
+		// the related link follows the attachment to its new key
+		relatedToPdf: bItems.find(i => i.isRegularItem() && i.getField("title") == "CP article").relatedItems.includes(bPdf.key),
+		// what the book replaced is kept as it was, and the original book is added
+		bookReplaces: (bBook.toJSON().relations[Zotero.Relations.replacedItemPredicate] || []).slice().sort().join("|")
+			== [...MERGED, `${header.sourceLibraryURI}/items/${book.key}`].sort().join("|"),
+		markerCleared: ZML.Settings.get(B.libraryID).copyIncomplete === false,
+		noSyncSettings: ZML.Settings.get(B.libraryID).fileSync.url == "" && !(await ZML.Storage.getPassword(B.libraryID, "secretuser")),
 	};
 	// Deleting the copy's library leaves the original's files alone
 	await ZML.Libraries.erase(B);
@@ -186,10 +217,12 @@ try {
 		&& out.opened.managed && out.opened.local && out.opened.noSharedKeys && out.opened.ownFile
 		&& out.B.noteNamesItsImage && out.opened.pdfToUpload && out.opened.unsynced
 		&& out.opened.replacedFinds.join() == "true" && out.opened.replacedPdfFinds.join() == "true"
-		&& out.opened.relatedPointsInside
+		&& out.opened.relatedPointsInside && out.opened.relatedToPdf && out.opened.bookReplaces
+		&& out.opened.markerCleared && out.opened.noSyncSettings
 		&& out.opened.myLibraryUntouched && out.opened.sourceUnchanged && out.opened.originalFilesSurvive;
 
-	// ---- open where the original is not (another computer): every key is kept
+	// ---- open where the original is not (another computer): the same, and when
+	// the new library gets the address the original had, no item replaces itself
 	let storageDirs = (await Zotero.Items.getAll(lib, false, true)).filter(i => i.isStoredFileAttachment())
 		.map(i => Zotero.Attachments.getStorageDirectory(i).path);
 	await ZML.Libraries.erase(A);
@@ -200,9 +233,23 @@ try {
 	let away = await ZML.Copy.open(copyPath, "CP B");
 	out.C = await describe(away.library);
 	out.awayDifferences = Object.keys(out.A).filter(k => JSON.stringify(out.A[k]) != JSON.stringify(out.C[k]));
-	out.away = { rekeyed: away.rekeyed, files: away.files, pdfOnDisk: out.C.pdfOnDisk, imageOnDisk: out.C.imageOnDisk };
-	out.awayPass = !out.awayDifferences.length && away.rekeyed == 0 && away.files == 2
-		&& out.C.pdfOnDisk && out.C.imageOnDisk && out.C.noteNamesItsImage;
+	let cURI = Zotero.URI.getLibraryURI(away.library.libraryID);
+	let selfReplaced = [], replacedCount = 0;
+	for (let item of await Zotero.Items.getAll(away.library.libraryID, false, true)) {
+		let list = item.getRelationsByPredicate(Zotero.Relations.replacedItemPredicate);
+		replacedCount += list.length;
+		if (list.includes(Zotero.URI.getItemURI(item))) {
+			selfReplaced.push(item.key);
+		}
+	}
+	out.away = {
+		rekeyed: away.rekeyed, files: away.files, pdfOnDisk: out.C.pdfOnDisk, imageOnDisk: out.C.imageOnDisk,
+		sameAddress: cURI == header.sourceLibraryURI, selfReplaced, replacedCount,
+	};
+	out.awayPass = out.awayDifferences.sort().join() == CHANGES.join() && away.rekeyed == 3 && away.files == 2
+		&& out.C.pdfOnDisk && out.C.imageOnDisk && out.C.noteNamesItsImage && !selfReplaced.length
+		// at the same address only the re-keyed attachments (3) and the book's two old records are listed
+		&& (out.away.sameAddress ? replacedCount == 5 : replacedCount == itemTotal + 2);
 	out.pass = !!out.savePass && !!out.openPass && !!out.awayPass;
 }
 catch (e) {

@@ -4,7 +4,7 @@
 const ZML = Zotero.MultipleLibraries;
 const Copy = ZML.Copy;
 const Cc = Components.classes, Ci = Components.interfaces;
-const NAMES = ["CP R", "CP R 2", "CP R 3", "CP R X", "CP R Mine"];
+const NAMES = ["CP R", "CP R 2", "CP R 3", "CP R X", "CP R Mine", "CP R Half", "CP R Whole"];
 let out = {};
 async function clean() {
 	for (let l of ZML.Libraries.getAll().filter(l => NAMES.includes(l.name))) {
@@ -98,7 +98,8 @@ try {
 	out.plainZip = await refused(plainZip);
 	out.refusalsPass = out.formatNewer.result == "format-newer:2" && out.unknownType.result == "unknown-type:hologram"
 		&& out.wrongKind.result == "not-a-copy:kind.zotlib" && out.duplicateKey.result == "damaged:dup.zotlib"
-		&& out.orphan.result == "damaged:orphan.zotlib" && out.unknownField.result != "no error"
+		&& out.orphan.result == "damaged:orphan.zotlib" && out.unknownField.result.startsWith("unknown-field:")
+		&& out.unknownField.result.includes("madeUpField")
 		&& out.pathInHeader.result == "damaged:escape.zotlib" && out.damaged.result == "damaged:damaged.zotlib"
 		&& out.notACopy.result == "not-a-copy:text.zotlib" && out.plainZip.result == "not-a-copy:plain.zotlib"
 		&& [out.formatNewer, out.unknownType, out.wrongKind, out.duplicateKey, out.orphan, out.unknownField,
@@ -148,7 +149,9 @@ try {
 	}
 	out.hostile.strays = strays;
 	out.hostilePass = out.hostile.onlyThePdfFolder && out.hostile.pdfThere && out.hostile.subfolderKept
-		&& out.hostile.inPdfDir.join() == "paper.pdf,sub" && !strays.length && added[`files/${att.key}/sub/ok.txt`];
+		&& out.hostile.inPdfDir.join() == "paper.pdf,sub" && !strays.length
+		// every hostile entry really was in the zip
+		&& Object.keys(added).length == 7 && Object.values(added).every(Boolean);
 
 	// ---- the same copy opened again: a second library with its own file
 	let second = await Copy.open(good, "CP R 3");
@@ -192,19 +195,47 @@ try {
 	out.cancelSaveLeft = (await IOUtils.getChildren(dest)).map(p => PathUtils.filename(p));
 	out.noFolder = await code(() => Copy.save(A.libraryID, PathUtils.join(tmp, "no-such-folder", "x.zotlib")));
 	out.noFolderMade = await IOUtils.exists(PathUtils.join(tmp, "no-such-folder"));
-	out.feed = await code(() => Copy.save(987654321, PathUtils.join(dest, "y.zotlib")));
+	out.noSuchLibrary = await code(() => Copy.save(987654321, PathUtils.join(dest, "y.zotlib")));
 	// A cancelled save over an existing copy leaves that copy as it was
 	let goodBytes = (await IOUtils.stat(good)).size;
 	let stopOver = false;
+	let savingSeen = false;
 	out.cancelOver = await code(() => Copy.save(A.libraryID, good, {
-		onProgress: (d, t, p) => { stopOver = true; }, isCancelled: () => stopOver,
+		// stop once the new copy's file is being written beside the old one
+		onProgress: (d, t, p) => {
+			if (p == "files") {
+				stopOver = true;
+				savingSeen = savingSeen || Zotero.File.pathToFile(good + ".saving").exists();
+			}
+		},
+		isCancelled: () => stopOver,
 	}));
+	out.cancelOverWasWriting = savingSeen;
+	out.cancelOverLeft = (await IOUtils.getChildren(tmp)).map(p => PathUtils.filename(p)).filter(n => /\.(saving|replaced)$/.test(n));
 	out.cancelOverKept = (await IOUtils.stat(good)).size == goodBytes && (await code(() => Copy.readHeader(good))) == "no error";
 	out.cancelPass = out.cancelOpen_check == "cancelled" && out.cancelOpen_data == "cancelled"
 		&& out.cancelOpen_files == "cancelled" && out.cancelOpenClean
 		&& out.cancelSave_data == "cancelled" && out.cancelSave_files == "cancelled" && !out.cancelSaveLeft.length
-		&& out.noFolder.startsWith("cannot-write") && !out.noFolderMade && out.feed == "not-a-library"
-		&& out.cancelOver == "cancelled" && out.cancelOverKept;
+		&& out.noFolder.startsWith("cannot-write") && !out.noFolderMade && out.noSuchLibrary == "not-a-library"
+		&& out.cancelOver == "cancelled" && out.cancelOverKept && out.cancelOverWasWriting && !out.cancelOverLeft.length;
+
+	// ---- a library left half made by an open that Zotero's exit interrupted is removed at the next start
+	let half = await ZML.Libraries.create("CP R Half");
+	let halfBook = new Zotero.Item("book"); halfBook.libraryID = half.libraryID; halfBook.setField("title", "Half"); await halfBook.saveTx();
+	let halfAtt = await Zotero.Attachments.importFromFile({ file: pdfPath, libraryID: half.libraryID, parentItemID: halfBook.id, contentType: "application/pdf" });
+	let halfDir = Zotero.Attachments.getStorageDirectory(halfAtt).path;
+	await ZML.Settings.update(half.libraryID, (c) => { c.copyIncomplete = true; });
+	let whole = await ZML.Libraries.create("CP R Whole");
+	let removed = await Copy.removeIncomplete();
+	out.incomplete = {
+		removed,
+		halfGone: !ZML.Libraries.getAll().some(l => l.name == "CP R Half"),
+		halfFilesGone: !(await IOUtils.exists(halfDir)),
+		wholeKept: ZML.Libraries.getAll().some(l => l.name == "CP R Whole"),
+		originalKept: ZML.Libraries.getAll().some(l => l.name == "CP R") && await att.fileExists(),
+	};
+	out.incompletePass = removed.join() == "CP R Half" && out.incomplete.halfGone && out.incomplete.halfFilesGone
+		&& out.incomplete.wholeKept && out.incomplete.originalKept;
 
 	// ---- from My Library: a linked file can't live in this kind of library, so
 	// it is left out with its highlights and counted; "My Publications" is dropped
@@ -226,6 +257,7 @@ try {
 	out.mine = {
 		savedItems: savedMine.items, missing: savedMine.missingFiles,
 		openedItems: openedMine.items, skippedLinked: openedMine.skippedLinked,
+		skippedWithLinked: openedMine.skippedWithLinked, savedLinked: savedMine.linkedFiles,
 		bookThere: !!copyBook, sameKey: !!copyBook && copyBook.key == mineBook.key,
 		inPublications: copyBook ? copyBook.inPublications : null,
 		linkedThere: mineItems.some(i => i.isAttachment() && i.attachmentLinkMode == Zotero.Attachments.LINK_MODE_LINKED_FILE),
@@ -233,11 +265,38 @@ try {
 		userLibraryUnchanged: userBefore == (await Zotero.Items.getAll(userLib, false, true)).map(i => [i.key, i.dateModified, i.version, i.synced].join("/")).sort().join(";"),
 	};
 	out.minePass = out.mine.bookThere && out.mine.sameKey && out.mine.inPublications === false
-		&& out.mine.skippedLinked >= 1 && !out.mine.linkedThere && !out.mine.highlightThere
+		&& out.mine.skippedLinked >= 1 && out.mine.skippedWithLinked >= 1
+		&& out.mine.savedLinked == out.mine.skippedLinked && !out.mine.linkedThere && !out.mine.highlightThere
 		&& out.mine.openedItems == mineItems.length && savedMine.items - out.mine.openedItems >= 2
 		&& out.mine.userLibraryUnchanged;
 
-	out.pass = out.refusalsPass && out.hostilePass && out.twicePass && out.cancelPass && out.minePass;
+	// ---- a leftover My Publications row for a number a new item is about to get
+	let nextID = (await Zotero.DB.valueQueryAsync("SELECT MAX(itemID) FROM items")) + 1;
+	let probe = new Zotero.Item("book"); probe.libraryID = A.libraryID; probe.setField("title", "probe"); await probe.saveTx();
+	let ahead = [];
+	for (let id = probe.id + 1; id <= probe.id + 40; id++) {
+		ahead.push(id);
+	}
+	await Zotero.DB.queryAsync(`INSERT OR IGNORE INTO publicationsItems VALUES (${ahead.join("), (")})`);
+	let third = await Copy.open(good, "CP R 3");
+	let thirdItems = await Zotero.Items.getAll(third.library.libraryID, false, true);
+	let hit = thirdItems.filter(i => ahead.includes(i.id));
+	let editable = "no error";
+	try {
+		for (let item of hit.filter(i => i.isRegularItem())) {
+			item.setField("title", item.getField("title") + " edited");
+			await item.saveTx();
+		}
+	}
+	catch (e) {
+		editable = String(e);
+	}
+	out.leftover = { nextID, hit: hit.length, inPublications: hit.filter(i => i.inPublications).length, editable };
+	await Zotero.DB.queryAsync(`DELETE FROM publicationsItems WHERE itemID IN (${ahead.join(",")})`);
+	out.leftoverPass = hit.length > 0 && out.leftover.inPublications == 0 && editable == "no error";
+
+	out.pass = out.refusalsPass && out.hostilePass && out.twicePass && out.cancelPass && out.incompletePass
+		&& out.minePass && out.leftoverPass;
 }
 catch (e) {
 	out.error = String(e) + "\n" + (e.stack || "").slice(0, 900);
@@ -245,6 +304,9 @@ catch (e) {
 finally {
 	for (let item of mine) {
 		try {
+			// (Zotero leaves a row behind if an item is deleted while in My Publications)
+			item.inPublications = false;
+			await item.saveTx();
 			await item.eraseTx();
 		}
 		catch (e) {}

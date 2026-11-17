@@ -310,15 +310,40 @@ are the front.
   anything else in the zip is ignored.
 - **Storage folders are shared between libraries.** Zotero keeps an
   attachment's files in `storage/<key>` whichever library the attachment is
-  in, so a copy opened beside its original would use, and on deletion remove,
-  the original's files. `_keysToChange()` gives a stored attachment a new key
-  when its key or folder is already in use on the computer; parents, the
+  in, so two libraries with an attachment of the same key use, and on
+  deletion remove, each other's files. The original can be on the computer
+  when a copy is opened or arrive later (a sync, a group joined), so
+  `_newKeys()` gives every stored attachment a new key on open; parents, the
   pictures named in note HTML, related links and last pages follow.
+- **Relations**: only `dc:relation` (related items) is rewritten to the new
+  library. Each item gains `dc:replaces` with its original's address, unless
+  that is its own address (a local library on another computer can get the
+  same synthetic group ID).
 - **Linked files** cannot be saved outside My Library (Zotero refuses), so
-  they are left out with their annotations and counted.
+  they are left out with their annotations and counted, at save and at open.
+- **Speed**: an ordinary `item.save()` reads the item back from the database
+  several times. `open()` saves with `skipCache`, as Zotero's sync does, and
+  loads the items in bulk (`Zotero.Items.loadAll`) once for each level of
+  parents, which is about four times faster. Transactions hold 100 items so
+  that other work in Zotero is not kept waiting.
+- **Interrupted open**: the new library carries `copyIncomplete` in its
+  settings until it is finished; `removeIncomplete()` at startup removes a
+  library that still has it.
+- **Replacing a copy**: the finished files are renamed into place only at
+  the end, the first part last. The older copy's files are moved aside first
+  and put back if any rename fails. A part's name already used by a file the
+  older copy does not own is never written over (`in-the-way`).
+- **A leftover in Zotero**: deleting an item that is in My Publications
+  leaves its row in `publicationsItems` (the table has no foreign key), and
+  a new item that later gets the same itemID is then taken to be in My
+  Publications, which makes it impossible to save outside My Library.
+  `open()` deletes such rows for the items it has just made. It is the only
+  place the plugin writes to one of Zotero's tables directly.
 - A zip reader's list of entries keeps the file mapped until it is garbage
   collected, which on Windows blocks replacing or deleting the copy, so
   readers are closed and collected at once (`_closeReaders`).
+- Entries that are symbolic links are skipped when files are placed (not
+  tested: Windows has none in zips).
 
 Not built: merging a copy into an existing library, and any use of the file
 to keep two computers in step.

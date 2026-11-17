@@ -94,6 +94,8 @@ var ZoteroMultipleLibraries = {
 
 		this.started = true;
 		this.Util.log("started");
+		// A library that an interrupted "New Library from File…" left half made
+		this.Copy.removeIncomplete().catch(e => this.Util.error(e));
 	},
 
 	onMainWindowLoad(window) {
