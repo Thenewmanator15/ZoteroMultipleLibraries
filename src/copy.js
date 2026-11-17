@@ -91,6 +91,23 @@ ZoteroMultipleLibraries.Copy = {
 		return zr;
 	},
 
+	/**
+	 * Close zip readers and let go of the files. A reader's list of entries
+	 * keeps the zip mapped until it is collected, which on Windows stops the
+	 * file being replaced or deleted, so collect now.
+	 */
+	_closeReaders(readers) {
+		for (let zr of readers) {
+			try {
+				zr.close();
+			}
+			catch (e) {}
+		}
+		if (readers.length) {
+			Components.utils.forceGC();
+		}
+	},
+
 	// Bytes one stored entry adds to a zip: local header, central directory
 	// record, the name twice, and room for the timestamp fields
 	_entryOverhead(entry) {
@@ -248,7 +265,7 @@ ZoteroMultipleLibraries.Copy = {
 			let entries = 1;
 			for (let name of ["data.json", ...chunkNames]) {
 				zw.addEntryFile(name, DEFLATE, Zotero.File.pathToFile(P.join(tmp, name)), false);
-				used += zw.getEntry(name).compressedSize + this._entryOverhead(name);
+				used += zw.getEntry(name).size + this._entryOverhead(name);
 				entries++;
 			}
 			// Room for library.json, which is written last because it names the parts
@@ -603,12 +620,7 @@ ZoteroMultipleLibraries.Copy = {
 			return { header, storedKeys };
 		}
 		finally {
-			for (let zr of open) {
-				try {
-					zr.close();
-				}
-				catch (e) {}
-			}
+			this._closeReaders(open);
 			await IO.remove(tmp, { recursive: true, ignoreAbsent: true });
 		}
 	},
@@ -934,12 +946,7 @@ ZoteroMultipleLibraries.Copy = {
 			};
 		}
 		catch (e) {
-			for (let zr of open.splice(0)) {
-				try {
-					zr.close();
-				}
-				catch (e2) {}
-			}
+			this._closeReaders(open.splice(0));
 			for (let storageDir of madeDirs) {
 				try {
 					await IO.remove(storageDir, { recursive: true, ignoreAbsent: true });
@@ -957,12 +964,7 @@ ZoteroMultipleLibraries.Copy = {
 			throw e;
 		}
 		finally {
-			for (let zr of open) {
-				try {
-					zr.close();
-				}
-				catch (e) {}
-			}
+			this._closeReaders(open);
 			await IO.remove(tmp, { recursive: true, ignoreAbsent: true });
 		}
 	},
