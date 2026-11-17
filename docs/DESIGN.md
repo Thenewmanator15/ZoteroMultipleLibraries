@@ -322,8 +322,8 @@ are the front.
 - **Linked files** cannot be saved outside My Library (Zotero refuses), so
   they are left out with their annotations and counted, at save and at open.
 - **Speed**: `open()` costs what Zotero's `item.save()` costs, about 5 ms for
-  an item with a dozen fields (45 queries, of which 26 write the fields one at
-  a time). Saving with `skipCache` and loading in bulk afterwards was tried
+  an item with a dozen fields (45 to 49 queries, about half of them writing
+  the fields one at a time). Saving with `skipCache` and loading in bulk afterwards was tried
   and measured side by side: no faster for such items, so the ordinary path
   is used. Transactions hold 100 items so that other work in Zotero is not
   kept waiting.
