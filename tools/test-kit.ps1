@@ -37,6 +37,17 @@ $Python = if ($env:PYTHON) { $env:PYTHON }
 $Dav = @(@{ Port = 8089; Delay = 0 }, @{ Port = 8090; Delay = 0 }, @{ Port = 8092; Delay = 300 })
 
 function Stop-Kit {
+	# Quit the way a person does first: a forced stop loses what Firefox saves
+	# late, such as the password store
+	$running = Get-CimInstance Win32_Process -Filter "Name='zotero.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($ProfileDir) }
+	if ($running) {
+		Invoke-Exec "setTimeout(() => Services.startup.quit(Ci.nsIAppStartup.eAttemptQuit), 200); return true" 5 | Out-Null
+		for ($i = 0; $i -lt 60; $i++) {
+			$left = Get-CimInstance Win32_Process -Filter "Name='zotero.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($ProfileDir) }
+			if (-not $left) { break }
+			Start-Sleep -Milliseconds 250
+		}
+	}
 	Get-CimInstance Win32_Process -Filter "Name='zotero.exe'" |
 		Where-Object { $_.CommandLine -and $_.CommandLine.Contains($ProfileDir) } |
 		ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
@@ -142,10 +153,16 @@ switch ($Command) {
 		if ($Arg) { $files = $files | Where-Object { $_.Name -match $Arg } }
 		foreach ($f in $files) {
 			$t0 = Get-Date
-			$json = Invoke-Exec (Get-Content -Raw -Encoding UTF8 $f.FullName)
+			$code = Get-Content -Raw -Encoding UTF8 $f.FullName
+			$json = Invoke-Exec $code
 			$secs = [math]::Round(((Get-Date) - $t0).TotalSeconds, 1)
 			Set-Content -Encoding UTF8 -Path (Join-Path $outDir ($f.BaseName + ".json")) -Value $json
 			"{0,-11} {1,6}s  {2}" -f (Get-Verdict $json), $secs, $f.Name
+			# A test that sets something up for the next one to check after a
+			# restart says so in a line "// kit: restart after"
+			if ($code -match '(?m)^// kit: restart after') {
+				Start-Kit | Out-Null
+			}
 		}
 	}
 	default { throw "unknown command $Command" }

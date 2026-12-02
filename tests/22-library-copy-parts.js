@@ -169,7 +169,10 @@ try {
 	// ---- a file that goes while the copy is being saved is counted, not fatal
 	Copy.PART_MAX_BYTES = caps.bytes;
 	Copy.BATCH_FILES = 1;
-	let victim = (await Zotero.Items.getAll(A.libraryID, false, true)).find(i => i.attachmentFilename == "f5.bin");
+	// The copy writes files in the order Zotero.Items.getAll gives; with one file
+	// a batch, the last of them is still to be written when the first batch
+	// reports progress (a fixed "f5.bin" was sometimes already written)
+	let victim = (await Zotero.Items.getAll(A.libraryID, false, true)).filter(i => /^f\d+\.bin$/.test(i.attachmentFilename || "")).pop();
 	let victimPath = await victim.getFilePathAsync();
 	let deleted = false;
 	let goneSave = await Copy.save(A.libraryID, PathUtils.join(tmp, "Gone.zotlib"), {

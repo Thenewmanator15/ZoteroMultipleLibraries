@@ -26,7 +26,7 @@ let tmpPath = PathUtils.join(PathUtils.tempDir, "zml-test-attachment.txt");
 await IOUtils.writeUTF8(tmpPath, "hello from the second library");
 let attachment = await Zotero.Attachments.importFromFile({ file: tmpPath, libraryID: lib.libraryID, parentItemID: item.id });
 let attPath = await attachment.getFilePathAsync();
-out.attachment = { libraryID: attachment.libraryID, fileExists: attPath ? await IOUtils.exists(attPath) : false, inStorage: !!attPath && attPath.includes("/storage/") };
+out.attachment = { libraryID: attachment.libraryID, fileExists: attPath ? await IOUtils.exists(attPath) : false, inStorage: !!attPath && PathUtils.split(attPath).includes("storage") };
 
 // Move an item from My Library into the local library (the API used for drag and drop)
 let userItem = new Zotero.Item("book");
